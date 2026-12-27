@@ -4,7 +4,10 @@ Oracle Cloud's **Always Free ARM instance** (`VM.Standard.A1.Flex`, up to 2 OCPU
 is often unavailable in popular regions such as Mumbai, Hyderabad, Frankfurt or Ashburn,
 failing with **"Out of host capacity"**.
 
-This project requests a **GitHub Actions** run every 15 minutes. GitHub may delay or skip runs.
+After a successful check without an instance, the workflow dispatches another run
+at least 15 minutes after the previous job started. A 15-minute cron is a backup.
+GitHub may delay runs. Only one run executes at a time. To stop retries, disable
+OCI A1 Sniper in Actions and cancel any active run.
 Changes to the script, requirements or sniper workflow on main also start a run.
 Launch attempts alternate sizes every 90 seconds by default, with longer waits after HTTP 429.
 When Oracle has capacity the script creates the instance and **emails you** the
@@ -85,7 +88,7 @@ Optional **Variables** (same page, *Variables* tab). These are not secret and ar
 | `SHAPE_CONFIGS` | `2:12,1:6` | `OCPU:RAM_GB` sizes, tried in order (Flex shapes only) |
 | `BOOT_VOLUME_GB` | `100` | boot disk size (Always Free total is 200 GB) |
 | `DISPLAY_NAME` | `free-arm-server` | instance name |
-| `RUN_MINUTES` | `25` | how long one run keeps retrying (keep below the workflow `timeout-minutes: 45`) |
+| `RUN_MINUTES` | `15` (Actions), `25` (local) | how long one run keeps retrying (keep below the workflow `timeout-minutes: 45`) |
 | `RETRY_INTERVAL_SECONDS` | `90` | delay between attempts (don't go lower; 60 caused repeated Oracle 429s) |
 
 ### 7. Run it
@@ -132,9 +135,9 @@ ssh -i oci_ssh ubuntu@<PUBLIC_IP>
 - To run again later: **Actions → OCI A1 Sniper → Enable workflow**.
 
 ### Private repositories
-Private repositories get 2,000 free Actions minutes per month. Set the variable `RUN_MINUTES=1`
-and change the cron in `.github/workflows/oci-sniper.yml` to `*/30 * * * *`, otherwise the
-minutes run out quickly.
+Continuous retries can consume paid Actions minutes in private repositories.
+Disable the workflow before making this repository private. Changing cron alone
+does not stop automatic dispatch.
 
 ## Running locally or on a Linux server
 ```bash
