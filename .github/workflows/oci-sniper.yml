@@ -8,7 +8,7 @@ name: OCI A1 Sniper
 on:
   schedule:
     # Every 15 min, offset from the top of the hour (GitHub delays or drops more runs at :00).
-    - cron: "4-59/15 * * * *"
+    - cron: "4,19,34,49 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -19,17 +19,30 @@ on:
 
 permissions:
   contents: read
-  actions: write # lets the job disable this workflow after success
+  actions: write # dispatch retries and disable after success
 
 concurrency:
   group: oci-sniper
   cancel-in-progress: false
 
 jobs:
+  # Use the same dispatch path on push and after a capacity miss.
   snipe:
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main'
+    outputs:
+      done: ${{ steps.snipe.outputs.done }}
+      started: ${{ steps.start.outputs.timestamp }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - id: start
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/oci-sniper.yml" --jq .state)
+          [[ "$state" == active ]] || exit 1
+          echo "timestamp=$(date +%s)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -64,7 +77,7 @@ jobs:
           SHAPE_CONFIGS: ${{ vars.SHAPE_CONFIGS }}
           BOOT_VOLUME_GB: ${{ vars.BOOT_VOLUME_GB }}
           DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
-          RUN_MINUTES: ${{ vars.RUN_MINUTES }}
+          RUN_MINUTES: ${{ vars.RUN_MINUTES || '15' }}
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
         run: python oracle_sniper.py
 
@@ -73,3 +86,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable oci-sniper.yml --repo "${{ github.repository }}"
+
+  queue-next:
+    needs: snipe
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (needs.snipe.result == 'success' && needs.snipe.outputs.done != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STARTED: ${{ needs.snipe.outputs.started }}
+    steps:
+      - name: Start next run unless stopped
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            [[ "$STARTED" =~ ^[0-9]+$ ]] || exit 1
+            remaining=$((STARTED + 900 - $(date +%s)))
+            if (( remaining > 0 )); then sleep "$remaining"; fi
+          fi
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/oci-sniper.yml" --jq .state)
+          if [[ "$state" == active ]]; then
+            gh workflow run oci-sniper.yml --repo "$GITHUB_REPOSITORY" --ref main
+          fi
