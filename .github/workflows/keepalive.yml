@@ -10,13 +10,30 @@ on:
 
 permissions:
   contents: write
+  actions: write # lets keepalive disable itself once the sniper is done
 
 jobs:
   keepalive:
     runs-on: ubuntu-latest
     steps:
+      - name: Stop keepalive once the sniper workflow is disabled (instance obtained)
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh api "repos/${{ github.repository }}/actions/workflows/oci-sniper.yml" --jq .state)
+          echo "oci-sniper workflow state: $state"
+          if [ "$state" != "active" ]; then
+            gh workflow disable keepalive.yml --repo "${{ github.repository }}"
+            echo "keepalive disabled itself"
+            echo "active=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v7
-      - run: |
+        if: steps.check.outputs.active == 'true'
+      - if: steps.check.outputs.active == 'true'
+        run: |
           date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/keepalive.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

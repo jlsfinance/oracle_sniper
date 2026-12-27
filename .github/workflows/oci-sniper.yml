@@ -1,5 +1,6 @@
 name: OCI A1 Sniper
 
+# Schedule refreshed 2026-12-27 (disable/enable + this file touch).
 # Safe for public repos:
 #  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
 #  - no pull_request trigger, so forks can never get the secrets
