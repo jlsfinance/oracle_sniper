@@ -132,7 +132,7 @@ IMAGE_OCID = env("OCI_IMAGE_OCID")                    # auto-detected if empty
 AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
-# Tried in order on every attempt: biggest free size first, then smaller ones.
+# Rotate sizes between attempts to avoid bursts of launch requests.
 SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
@@ -229,6 +229,10 @@ def fault_domain_for(fault_domains, attempt):
     if not fault_domains:
         return None
     return fault_domains[(attempt - 1) % len(fault_domains)]
+
+
+def size_for_attempt(sizes, attempt):
+    return sizes[(attempt - 1) % len(sizes)]
 
 
 def pick_subnet(network):
@@ -348,61 +352,60 @@ def run():
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
+    limit_hits = 0
     while True:
         attempt += 1
         wait = RETRY_INTERVAL
-        limit_hits = 0
+        if (attempt - 1) % len(SHAPE_CONFIGS) == 0:
+            limit_hits = 0
 
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                fault_domain=fault_domain_for(fault_domains, attempt),
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-            )
-            try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
-                        if a1_instance_exists(compute):
-                            send_email(
-                                "OCI sniper stopped: limit exceeded",
-                                f"Every size was refused with a limit error:\n{err.message}\n\n"
-                                "A live A1 instance already uses your free quota.",
-                            )
-                            set_github_output("done", "true")
-                        else:
-                            # No A1 instance exists, so this limit looks temporary.
-                            # Do not disable the workflow; the next run retries.
-                            log("Limit error but no A1 instance exists - will retry next run.")
-                        return
-                    continue
+        ocpus, mem = size_for_attempt(SHAPE_CONFIGS, attempt)
+        size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+        details = oci.core.models.LaunchInstanceDetails(
+            compartment_id=COMPARTMENT,
+            availability_domain=ad,
+            fault_domain=fault_domain_for(fault_domains, attempt),
+            display_name=DISPLAY_NAME,
+            shape=SHAPE,
+            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                ocpus=ocpus, memory_in_gbs=mem
+            ) if IS_FLEX else None,
+            source_details=oci.core.models.InstanceSourceViaImageDetails(
+                image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+            ),
+            create_vnic_details=oci.core.models.CreateVnicDetails(
+                subnet_id=subnet_id, assign_public_ip=True
+            ),
+            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+        )
+        try:
+            inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
+        except oci.exceptions.ServiceError as err:
+            if is_capacity_error(err):
+                log(f"#{attempt} {size}: out of capacity")
+            elif err.status == 429:
+                log(f"#{attempt} rate limited (429) - backing off")
+                wait = RETRY_INTERVAL * 3
+            elif err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
+                # Quota partly used elsewhere? A smaller size may still fit.
+                log(f"#{attempt} {size}: service limit exceeded")
+                limit_hits += 1
+                if limit_hits == len(SHAPE_CONFIGS):
+                    if a1_instance_exists(compute):
+                        send_email(
+                            "OCI sniper stopped: limit exceeded",
+                            f"Every size was refused with a limit error:\n{err.message}\n\n"
+                            "A live A1 instance already uses your free quota.",
+                        )
+                        set_github_output("done", "true")
+                    else:
+                        # No A1 instance exists, so this limit looks temporary.
+                        # Do not disable the workflow; the next run retries.
+                        log("Limit error but no A1 instance exists - will retry next run.")
+                    return
+            else:
                 raise
-
+        else:
             mask(inst.id)
             log(f"Launch accepted with {size}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)

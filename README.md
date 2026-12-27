@@ -4,8 +4,10 @@ Oracle Cloud's **Always Free ARM instance** (`VM.Standard.A1.Flex`, up to 2 OCPU
 is often unavailable in popular regions such as Mumbai, Hyderabad, Frankfurt or Ashburn,
 failing with **"Out of host capacity"**.
 
-This project runs on **GitHub Actions** every 15 minutes, retries the launch about once a
-minute, and as soon as Oracle has capacity it creates the instance and **emails you** the
+This project requests a **GitHub Actions** run every 15 minutes. GitHub may delay or skip runs.
+Changes to the script, requirements or sniper workflow on main also start a run.
+Launch attempts alternate sizes every 90 seconds by default, with longer waits after HTTP 429.
+When Oracle has capacity the script creates the instance and **emails you** the
 details. After success the workflow **disables itself**.
 
 - Free: GitHub Actions minutes are unlimited for public repositories
@@ -83,7 +85,7 @@ Optional **Variables** (same page, *Variables* tab). These are not secret and ar
 | `SHAPE_CONFIGS` | `2:12,1:6` | `OCPU:RAM_GB` sizes, tried in order (Flex shapes only) |
 | `BOOT_VOLUME_GB` | `100` | boot disk size (Always Free total is 200 GB) |
 | `DISPLAY_NAME` | `free-arm-server` | instance name |
-| `RUN_MINUTES` | `25` | how long one run keeps retrying (keep below the workflow `timeout-minutes: 35`) |
+| `RUN_MINUTES` | `25` | how long one run keeps retrying (keep below the workflow `timeout-minutes: 45`) |
 | `RETRY_INTERVAL_SECONDS` | `90` | delay between attempts (don't go lower; 60 caused repeated Oracle 429s) |
 
 ### 7. Run it

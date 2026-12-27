@@ -1,6 +1,5 @@
 name: OCI A1 Sniper
 
-# Schedule refreshed 2026-12-27 (disable/enable + this file touch).
 # Safe for public repos:
 #  - every account-specific value is a SECRET (secrets are masked in logs, vars are not)
 #  - no pull_request trigger, so forks can never get the secrets
@@ -9,8 +8,14 @@ name: OCI A1 Sniper
 on:
   schedule:
     # Every 15 min, offset from the top of the hour (GitHub delays or drops more runs at :00).
-    - cron: "7,22,37,52 * * * *"
+    - cron: "4-59/15 * * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/oci-sniper.yml'
+      - 'oracle_sniper.py'
+      - 'requirements.txt'
 
 permissions:
   contents: read
@@ -23,7 +28,7 @@ concurrency:
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:

@@ -51,6 +51,12 @@ def test_env_int_rejects_garbage():
         del os.environ["BOOT_VOLUME_GB"]
 
 
+def test_size_rotation():
+    sizes = [(2, 12), (1, 6)]
+    assert [sniper.size_for_attempt(sizes, i) for i in range(1, 5)] == sizes * 2
+    assert sniper.size_for_attempt([(0, 0)], 3) == (0, 0)
+
+
 def test_fault_domain_rotation():
     fds = ["FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"]
     assert [sniper.fault_domain_for(fds, a) for a in (1, 2, 3, 4)] == fds + [fds[0]]
