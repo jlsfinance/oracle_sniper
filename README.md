@@ -84,7 +84,7 @@ Optional **Variables** (same page, *Variables* tab). These are not secret and ar
 | `BOOT_VOLUME_GB` | `100` | boot disk size (Always Free total is 200 GB) |
 | `DISPLAY_NAME` | `free-arm-server` | instance name |
 | `RUN_MINUTES` | `25` | how long one run keeps retrying (keep below the workflow `timeout-minutes: 35`) |
-| `RETRY_INTERVAL_SECONDS` | `60` | delay between attempts (don't go lower) |
+| `RETRY_INTERVAL_SECONDS` | `90` | delay between attempts (don't go lower; 60 caused repeated Oracle 429s) |
 
 ### 7. Run it
 **Actions → OCI A1 Sniper → Run workflow.** The log looks like this:

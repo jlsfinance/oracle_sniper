@@ -79,6 +79,22 @@ def env(name, default=None, required=False):
     return value
 
 
+def env_int(name, default):
+    raw = env(name, str(default))
+    try:
+        return int(raw)
+    except ValueError:
+        fail(f"{name} must be a whole number, got: {raw}")
+
+
+def env_float(name, default):
+    raw = env(name, str(default))
+    try:
+        return float(raw)
+    except ValueError:
+        fail(f"{name} must be a number, got: {raw}")
+
+
 def parse_shapes(raw):
     """'2:12,1:6' -> [(2.0, 12.0), (1.0, 6.0)]"""
     shapes = []
@@ -122,16 +138,16 @@ SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
 IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
     SHAPE_CONFIGS = [(0, 0)]
-BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
+BOOT_VOLUME_GB = env_int("BOOT_VOLUME_GB", 100)
 DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
-RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
+RETRY_INTERVAL = env_int("RETRY_INTERVAL_SECONDS", 90)
+RUN_MINUTES = env_float("RUN_MINUTES", 25)  # how long one run keeps trying
 
 SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = int(env("SMTP_PORT", "465"))
+SMTP_PORT = env_int("SMTP_PORT", 465)
 SMTP_USER = env("SMTP_USER")
 SMTP_PASS = env("SMTP_PASS")
 EMAIL_TO = env("EMAIL_TO", SMTP_USER)
@@ -153,7 +169,7 @@ def set_github_output(key, value):
 def send_email(subject, body):
     if not (SMTP_USER and SMTP_PASS and EMAIL_TO):
         log("Email not configured (SMTP_USER / SMTP_PASS / EMAIL_TO) - skipping email.")
-        return
+        return False
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = SMTP_USER
@@ -170,8 +186,10 @@ def send_email(subject, body):
                 s.login(SMTP_USER, SMTP_PASS)
                 s.send_message(msg)
         log("Email sent.")
+        return True
     except Exception as exc:  # never let email failure hide a created instance
         log(f"Email failed: {type(exc).__name__}: {exc}")
+        return False
 
 
 def is_capacity_error(err):
@@ -196,6 +214,21 @@ def pick_availability_domain(identity):
         fail("No availability domains found - check region / credentials.")
     mask(ads[0].name)
     return ads[0].name
+
+
+def pick_fault_domains(identity, ad):
+    """Fault domains in this AD; capacity is per fault domain, so rotate tries."""
+    try:
+        fds = identity.list_fault_domains(compartment_id=TENANCY, availability_domain=ad).data
+    except oci.exceptions.ServiceError:
+        return []
+    return [fd.name for fd in fds]
+
+
+def fault_domain_for(fault_domains, attempt):
+    if not fault_domains:
+        return None
+    return fault_domains[(attempt - 1) % len(fault_domains)]
 
 
 def pick_subnet(network):
@@ -256,6 +289,28 @@ def public_ip_of(compute, network, instance_id):
     return None
 
 
+def wait_for_public_ip(compute, network, instance_id, timeout=300):
+    """Public IP can lag a little behind RUNNING; poll instead of emailing a blank."""
+    end = time.time() + timeout
+    while True:
+        ip = public_ip_of(compute, network, instance_id)
+        if ip or time.time() >= end:
+            return ip
+        time.sleep(10)
+
+
+def a1_instance_exists(compute):
+    """Any live A1 instance (any name) means the free A1 quota is really in use."""
+    instances = oci.pagination.list_call_get_all_results(
+        compute.list_instances, compartment_id=COMPARTMENT
+    ).data
+    return any(
+        (inst.shape or "").startswith("VM.Standard.A1")
+        and inst.lifecycle_state not in ("TERMINATED", "TERMINATING")
+        for inst in instances
+    )
+
+
 def wait_until_running(compute, instance_id, timeout=600):
     end = time.time() + timeout
     state = None
@@ -283,6 +338,9 @@ def run():
         return
 
     ad = pick_availability_domain(identity)
+    fault_domains = pick_fault_domains(identity, ad)
+    if fault_domains:
+        log(f"Rotating tries across {len(fault_domains)} fault domain(s).")
     subnet_id = pick_subnet(network)
     image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
@@ -300,6 +358,7 @@ def run():
             details = oci.core.models.LaunchInstanceDetails(
                 compartment_id=COMPARTMENT,
                 availability_domain=ad,
+                fault_domain=fault_domain_for(fault_domains, attempt),
                 display_name=DISPLAY_NAME,
                 shape=SHAPE,
                 shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
@@ -329,12 +388,17 @@ def run():
                     log(f"#{attempt} {size}: service limit exceeded")
                     limit_hits += 1
                     if limit_hits == len(SHAPE_CONFIGS):
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
-                        )
-                        set_github_output("done", "true")
+                        if a1_instance_exists(compute):
+                            send_email(
+                                "OCI sniper stopped: limit exceeded",
+                                f"Every size was refused with a limit error:\n{err.message}\n\n"
+                                "A live A1 instance already uses your free quota.",
+                            )
+                            set_github_output("done", "true")
+                        else:
+                            # No A1 instance exists, so this limit looks temporary.
+                            # Do not disable the workflow; the next run retries.
+                            log("Limit error but no A1 instance exists - will retry next run.")
                         return
                     continue
                 raise
@@ -346,11 +410,11 @@ def run():
                 log(f"Instance went to {state} (capacity reclaimed). Retrying.")
                 continue
 
-            ip = public_ip_of(compute, network, inst.id)
+            ip = wait_for_public_ip(compute, network, inst.id)
             mask(ip)
             ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
+            log(f"SUCCESS: instance is {state}.")
+            emailed = send_email(
                 "OCI instance created",
                 f"Your Oracle Cloud instance is ready.\n\n"
                 f"Name:      {DISPLAY_NAME}\n"
@@ -363,6 +427,8 @@ def run():
                 f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
                 f"The GitHub workflow will now disable itself.\n",
             )
+            if not emailed:
+                log("Email did not go out - check the OCI console for the public IP.")
             set_github_output("done", "true")
             return
 
