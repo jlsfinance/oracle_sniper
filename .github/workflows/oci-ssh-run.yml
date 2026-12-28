@@ -1,0 +1,73 @@
+name: OCI SSH Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Server par chalane wala script (secret kabhi mat likho)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sshrun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: SSH se script chalao
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          ssh-keygen -t ed25519 -f /tmp/runner_key -N "" -q
+          python - <<'PY'
+          import os, subprocess, time
+          import oci
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"],
+                 "tenancy": os.environ["OCI_TENANCY_OCID"],
+                 "region": os.environ.get("OCI_REGION") or "ap-mumbai-1"}
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = os.environ["OCI_TENANCY_OCID"]
+          compute = oci.core.ComputeClient(cfg)
+          network = oci.core.VirtualNetworkClient(cfg)
+          inst = [i for i in compute.list_instances(tenancy).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
+          pub = open("/tmp/runner_key.pub").read().strip()
+          meta = dict(inst.metadata or {})
+          existing = meta.get("ssh_authorized_keys", "")
+          if pub not in existing:
+              meta["ssh_authorized_keys"] = (existing + "\n" + pub).strip()
+              compute.update_instance(inst.id, oci.core.models.UpdateInstanceDetails(metadata=meta))
+              print("runner ki chaabi jod di")
+          vnic_id = compute.list_vnic_attachments(tenancy, instance_id=inst.id).data[0].vnic_id
+          ip = network.get_vnic(vnic_id).data.public_ip
+          script = os.environ["SCRIPT"]
+          for attempt in range(12):
+              r = subprocess.run(["ssh", "-i", "/tmp/runner_key", "-o", "StrictHostKeyChecking=accept-new",
+                                  "-o", "ConnectTimeout=15", f"ubuntu@{ip}", script],
+                                 capture_output=True, text=True, timeout=1200)
+              if r.returncode == 0:
+                  print(r.stdout)
+                  break
+              print(f"koshish {attempt+1} fail: {r.stderr.strip()[:200]}")
+              time.sleep(20)
+          else:
+              raise SystemExit("SSH nahi hua")
+          PY
