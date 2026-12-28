@@ -28,9 +28,9 @@ jobs:
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
           OCI_REGION: ${{ vars.OCI_REGION }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SCRIPT: ${{ inputs.script }}
         run: |
-          ssh-keygen -t ed25519 -f /tmp/runner_key -N "" -q
           python - <<'PY'
           import os, subprocess, time
           import oci
@@ -38,6 +38,12 @@ jobs:
           with open("/tmp/oci_key.pem", "w") as f:
               f.write(key)
           os.chmod("/tmp/oci_key.pem", 0o600)
+          ssh_key = os.environ["SSH_PRIVATE_KEY"].replace("\\n", "\n")
+          if not ssh_key.endswith("\n"):
+              ssh_key += "\n"
+          with open("/tmp/runner_key", "w") as f:
+              f.write(ssh_key)
+          os.chmod("/tmp/runner_key", 0o600)
           cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
                  "fingerprint": os.environ["OCI_FINGERPRINT"],
                  "tenancy": os.environ["OCI_TENANCY_OCID"],
@@ -49,13 +55,6 @@ jobs:
           compute = oci.core.ComputeClient(cfg)
           network = oci.core.VirtualNetworkClient(cfg)
           inst = [i for i in compute.list_instances(tenancy).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
-          pub = open("/tmp/runner_key.pub").read().strip()
-          meta = dict(inst.metadata or {})
-          existing = meta.get("ssh_authorized_keys", "")
-          if pub not in existing:
-              meta["ssh_authorized_keys"] = (existing + "\n" + pub).strip()
-              compute.update_instance(inst.id, oci.core.models.UpdateInstanceDetails(metadata=meta))
-              print("runner ki chaabi jod di")
           vnic_id = compute.list_vnic_attachments(tenancy, instance_id=inst.id).data[0].vnic_id
           ip = network.get_vnic(vnic_id).data.public_ip
           script = os.environ["SCRIPT"]
