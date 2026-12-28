@@ -36,15 +36,15 @@ jobs:
           with open("/tmp/oci_key.pem", "w") as f:
               f.write(key)
           os.chmod("/tmp/oci_key.pem", 0o600)
-          cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
-                 "fingerprint": os.environ["OCI_FINGERPRINT"],
-                 "tenancy": os.environ["OCI_TENANCY_OCID"],
-                 "region": os.environ.get("OCI_REGION") or "ap-mumbai-1"}
+          cfg = {"user": os.environ["OCI_USER_OCID"].strip(), "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+                 "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+                 "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip()}
           if os.environ.get("OCI_KEY_PASSPHRASE"):
               cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
           oci.config.validate_config(cfg)
-          tenancy = os.environ["OCI_TENANCY_OCID"]
-          comp = os.environ.get("OCI_COMPARTMENT_OCID") or tenancy
+          tenancy = os.environ["OCI_TENANCY_OCID"].strip()
+          comp = (os.environ.get("OCI_COMPARTMENT_OCID") or "").strip() or tenancy
           try:
               usage = oci.usage_api.UsageapiClient(cfg)
               now = datetime.datetime.now(datetime.timezone.utc)
@@ -70,6 +70,23 @@ jobs:
           print("public key taiyaar hai", flush=True)
           compute = oci.core.ComputeClient(cfg)
           block = oci.core.BlockstorageClient(cfg)
+          network = oci.core.VirtualNetworkClient(cfg)
+          identity = oci.identity.IdentityClient(cfg)
+          ad = (os.environ.get("OCI_AVAILABILITY_DOMAIN") or "").strip()
+          if not ad:
+              ad = identity.list_availability_domains(comp).data[0].name
+              print("availability domain auto-detect ho gaya", flush=True)
+          subnet_id = (os.environ.get("OCI_SUBNET_OCID") or "").strip()
+          if not subnet_id:
+              subs = [s for s in network.list_subnets(comp).data if not s.prohibit_public_ip_on_vnic and s.lifecycle_state == "AVAILABLE"]
+              subnet_id = subs[0].id
+              print("public subnet auto-detect ho gaya", flush=True)
+          image_id = (os.environ.get("OCI_IMAGE_OCID") or "").strip()
+          if not image_id:
+              imgs = compute.list_images(comp, operating_system="Canonical Ubuntu", shape="VM.Standard.A1.Flex", sort_by="TIMECREATED", sort_order="DESC").data
+              imgs = [i for i in imgs if "aarch64" in (i.display_name or "") and i.lifecycle_state == "AVAILABLE"]
+              image_id = imgs[0].id
+              print(f"ubuntu arm image auto-detect ho gaya name={imgs[0].display_name}", flush=True)
           old = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state not in ("TERMINATED", "TERMINATING")]
           for inst in old:
               print(f"purana server mila state={inst.lifecycle_state}, terminate kar raha hun", flush=True)
@@ -90,24 +107,21 @@ jobs:
                   raise SystemExit("purana server TERMINATED nahi hua")
           if not old:
               print("purana server nahi mila, seedha naya banata hun", flush=True)
-          try:
-              boots = block.list_boot_volumes(os.environ["OCI_AVAILABILITY_DOMAIN"], comp).data
-              for bv in boots:
-                  if bv.lifecycle_state == "AVAILABLE":
-                      print(f"bachi boot volume delete kar raha hun gb={bv.size_in_gbs}", flush=True)
-                      block.delete_boot_volume(bv.id)
-              time.sleep(10)
-          except Exception as e:
-              print(f"boot volume saaf karne me dikkat: {type(e).__name__}", flush=True)
+          boots = block.list_boot_volumes(availability_domain=ad, compartment_id=comp).data
+          for bv in boots:
+              if bv.lifecycle_state == "AVAILABLE":
+                  print(f"bachi boot volume delete kar raha hun gb={bv.size_in_gbs}", flush=True)
+                  block.delete_boot_volume(bv.id)
+          time.sleep(10)
           cloud = "#cloud-config\nruncmd:\n  - apt-get update\n  - apt-get install -y docker.io docker-compose-v2\n  - systemctl enable --now docker\n  - usermod -aG docker ubuntu\n"
           details = oci.core.models.LaunchInstanceDetails(
               compartment_id=comp,
-              availability_domain=os.environ["OCI_AVAILABILITY_DOMAIN"],
+              availability_domain=ad,
               display_name="free-arm-server",
               shape="VM.Standard.A1.Flex",
-              shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12),
-              source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=os.environ["OCI_IMAGE_OCID"], boot_volume_size_in_gbs=100),
-              create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=os.environ["OCI_SUBNET_OCID"], assign_public_ip=True),
+              shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=2.0, memory_in_gbs=12.0),
+              source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=image_id, boot_volume_size_in_gbs=int(100)),
+              create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=subnet_id, assign_public_ip=True),
               metadata={"ssh_authorized_keys": pub, "user_data": base64.b64encode(cloud.encode()).decode()})
           new = None
           for attempt in range(1, 11):
@@ -117,7 +131,7 @@ jobs:
                   break
               except oci.exceptions.ServiceError as e:
                   msg = (e.message or "").lower()
-                  print(f"launch koshish {attempt} fail status={e.status} code={e.code}", flush=True)
+                  print(f"launch koshish {attempt} fail status={e.status} code={e.code} message={e.message}", flush=True)
                   if "capacity" in msg or e.status in (429, 500):
                       if attempt < 10:
                           time.sleep(90)
