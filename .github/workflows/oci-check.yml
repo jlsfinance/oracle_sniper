@@ -46,7 +46,7 @@ jobs:
           if os.environ.get("OCI_KEY_PASSPHRASE"):
               cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
           oci.config.validate_config(cfg)
-          comp = os.environ["OCI_COMPARTMENT_OCID"]
+          comp = os.environ.get("OCI_COMPARTMENT_OCID") or os.environ["OCI_TENANCY_OCID"]
           tenancy = os.environ["OCI_TENANCY_OCID"]
 
           compute = oci.core.ComputeClient(cfg)
@@ -107,7 +107,7 @@ jobs:
           print("=== BUDGETS ===")
           try:
               budget = oci.budget.BudgetClient(cfg)
-              budgets = budget.list_budgets(comp).data
+              budgets = budget.list_budgets(tenancy).data
               if not budgets:
                   print("koi budget/alert nahi laga hai")
               for b in budgets:
