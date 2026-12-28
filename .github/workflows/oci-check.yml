@@ -74,7 +74,7 @@ jobs:
 
           print("=== BLOCK VOLUMES ===")
           total_gb = 0
-          for vol in block.list_volumes(comp).data:
+          for vol in block.list_volumes(compartment_id=comp).data:
               if vol.lifecycle_state in ("TERMINATED", "TERMINATING"):
                   continue
               total_gb += vol.size_in_gbs or 0
