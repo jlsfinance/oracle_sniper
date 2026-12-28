@@ -96,21 +96,11 @@ jobs:
           import tempfile,pathlib
           if os.environ["MODE"]=="copy":
               assert len(a)>0 and inst.shape=="VM.Standard.A1.Flex" and any(x.sku_name=="Standard - A1" for x in a) and not any(x.computed_amount for x in a if "A1" in str(x.sku_name)) and sum(x.computed_amount or 0 for x in a)<0.30
-              with tempfile.TemporaryDirectory() as folder:
-                  env=dict(os.environ,DB=os.environ["SUPABASE_DB_URL"].strip())
-                  assert 'pfqmqpboomwtxgyfqnsn' in env['DB']
-                  def safe(cmd,script='',env=None):
-                      r=subprocess.run(cmd,input=script,text=True,capture_output=True,env=env)
-                      for line in r.stdout.splitlines():
-                          if line.startswith(('RESULT ','CHECK ','pg=','used_MB=','env_mode=')): print(line)
-                      if r.returncode:
-                          print("RESULT diagnostics",[m for m in ["password authentication failed","permission denied","server version mismatch","does not exist","already exists","invalid snapshot","could not","connection refused","timeout","failed to resolve","not found","syntax error","cannot drop","depends on","Permission denied","invalid","out of memory","no space","connection to server"] if m in r.stderr]); sys.exit("Failed "+cmd[0])
-                  safe(['docker','run','--rm','--user',str(os.getuid())+':'+str(os.getgid()),'-i','-e','DB','-e','PGOPTIONS=-c default_transaction_read_only=on','-v',folder+':/out','postgres:17','bash','-se'],SOURCE,env)
-                  files=[folder+'/'+s for s in ('backup.dump','counts','extra')]
-                  assert all(os.access(f,os.R_OK) for f in files)
-                  print('RESULT bytes',os.stat(files[0]).st_size)
-                  safe(SSH+['chmod 700 ~/supabase-copy'])
-                  safe(SCP+files+[f'ubuntu@{ip}:supabase-copy/'])
-                  safe(SSH+["bash -se"],RESTORE+"\n"+CHECK)
-              print('RESULT runner_removed',not os.path.exists(folder))
+              import shlex
+              script="cd ~/supabase-copy && test -s counts && test -s extra && test -s backup.dump || exit 1\n"+RESTORE+"\nset +e\n"+CHECK
+              r=subprocess.run(SSH+["bash -c "+shlex.quote(script)],capture_output=True,text=True)
+              for line in r.stdout.splitlines():
+                  if line.startswith(('RESULT ','CHECK ','pg=','used_MB=','env_mode=','ERROR ','pg_restore (')): print(line)
+              print("RESULT diagnostics",[m for m in ["permission denied","does not exist","already exists","invalid","failed","not found","syntax error","cannot drop","depends on","Permission denied","no space","connection to server"] if m in r.stderr])
+              assert r.returncode==0 and "RESULT server_dump_removed" in r.stdout
           PY
