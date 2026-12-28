@@ -66,11 +66,13 @@ jobs:
           print("command bhej diya, intezaar...")
           for _ in range(140):
               time.sleep(10)
-              got = agent.get_instance_agent_command(cmd.id).data
-              if got.lifecycle_state in ("SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELED"):
-                  print(f"state={got.lifecycle_state}")
-                  if got.content and got.content.output:
-                      print(got.content.output.text or "(koi output nahi)")
+              execs = agent.list_instance_agent_command_executions(instance_agent_command_id=cmd.id, compartment_id=tenancy).data
+              state = execs[0].lifecycle_state if execs else "PENDING"
+              if state in ("SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELED"):
+                  print(f"state={state}")
+                  got = agent.get_instance_agent_command(cmd.id).data
+                  out = got.content.output if got.content else None
+                  print((out.text if out and out.text else "(koi output nahi)"))
                   break
           else:
               print("samay khatm, command abhi bhi chal raha ho sakta hai")
