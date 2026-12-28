@@ -1,0 +1,77 @@
+name: OCI Run Command
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Server par chalane wala script (secret kabhi mat likho, public repo hai)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Run command on instance
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          python - <<'PY'
+          import os, time
+          import oci
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"],
+                 "tenancy": os.environ["OCI_TENANCY_OCID"],
+                 "region": os.environ.get("OCI_REGION") or "ap-mumbai-1"}
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = os.environ["OCI_TENANCY_OCID"]
+          compute = oci.core.ComputeClient(cfg)
+          inst = None
+          for i in compute.list_instances(tenancy).data:
+              if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING":
+                  inst = i
+          if not inst:
+              raise SystemExit("free-arm-server RUNNING nahi mila")
+          agent = oci.compute_instance_agent.ComputeInstanceAgentClient(cfg)
+          details = oci.compute_instance_agent.models.CreateInstanceAgentCommandDetails(
+              compartment_id=tenancy,
+              execution_time_out_in_seconds=1500,
+              target=oci.compute_instance_agent.models.InstanceAgentCommandTarget(instance_id=inst.id),
+              content=oci.compute_instance_agent.models.InstanceAgentCommandContent(
+                  source=oci.compute_instance_agent.models.InstanceAgentCommandSourceViaTextDetails(
+                      source_type="TEXT", text=os.environ["SCRIPT"]),
+                  output=oci.compute_instance_agent.models.InstanceAgentCommandOutputViaTextDetails(
+                      output_type="TEXT")))
+          cmd = agent.create_instance_agent_command(details).data
+          print("command bhej diya, intezaar...")
+          for _ in range(140):
+              time.sleep(10)
+              got = agent.get_instance_agent_command(cmd.id).data
+              if got.lifecycle_state in ("SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELED"):
+                  print(f"state={got.lifecycle_state}")
+                  if got.content and got.content.output:
+                      print(got.content.output.text or "(koi output nahi)")
+                  break
+          else:
+              print("samay khatm, command abhi bhi chal raha ho sakta hai")
+          PY
