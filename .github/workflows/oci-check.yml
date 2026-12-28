@@ -86,10 +86,11 @@ jobs:
               usage = oci.usage_api.UsageapiClient(cfg)
               now = datetime.datetime.now(datetime.timezone.utc)
               start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+              end = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
               req = oci.usage_api.models.RequestSummarizedUsagesDetails(
                   tenant_id=tenancy,
                   time_usage_started=start,
-                  time_usage_ended=now,
+                  time_usage_ended=end,
                   granularity="MONTHLY",
                   query_type="COST",
                   group_by=["service"],
@@ -117,7 +118,7 @@ jobs:
 
           print("=== QUOTA POLICIES ===")
           try:
-              identity = oci.identity.IdentityClient(cfg)
+              identity = oci.limits.QuotasClient(cfg)
               quotas = identity.list_quotas(tenancy).data
               if not quotas:
                   print("koi quota policy nahi lagi hai")
