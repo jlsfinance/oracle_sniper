@@ -1,0 +1,81 @@
+name: OCI Agent Plugins
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Check and enable run command plugin
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os
+          import oci
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"],
+                 "tenancy": os.environ["OCI_TENANCY_OCID"],
+                 "region": os.environ.get("OCI_REGION") or "ap-mumbai-1"}
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = os.environ["OCI_TENANCY_OCID"]
+          compute = oci.core.ComputeClient(cfg)
+          inst = None
+          for i in compute.list_instances(tenancy).data:
+              if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING":
+                  inst = i
+          print(f"instance mila state={inst.lifecycle_state}")
+          ac = inst.agent_config
+          print(f"agent_config management_disabled={ac.is_management_disabled if ac else None} monitoring_disabled={ac.is_monitoring_disabled if ac else None}")
+          plugins = ac.plugins_config if ac and ac.plugins_config else []
+          for p in plugins:
+              print(f"plugin name={p.name} desired={p.desired_state}")
+          agent = oci.compute_instance_agent.ComputeInstanceAgentClient(cfg)
+          try:
+              execs = agent.list_instance_agent_command_executions(tenancy, inst.id).data
+              print(f"executions kul={len(execs)}")
+              for e in execs[:5]:
+                  print(f"  exec state={e.lifecycle_state} attrs={[a for a in dir(e) if not a.startswith('_')]}")
+          except Exception as ex:
+              print(f"executions padhne me galti: {ex}")
+          need = [p for p in plugins if p.name == "Compute Instance Run Command" and p.desired_state != "ENABLED"]
+          if need or not plugins:
+              new_plugins = []
+              seen = False
+              for p in plugins:
+                  if p.name == "Compute Instance Run Command":
+                      seen = True
+                      new_plugins.append(oci.core.models.InstanceAgentPluginConfigDetails(name=p.name, desired_state="ENABLED"))
+                  else:
+                      new_plugins.append(oci.core.models.InstanceAgentPluginConfigDetails(name=p.name, desired_state=p.desired_state))
+              if not seen:
+                  new_plugins.append(oci.core.models.InstanceAgentPluginConfigDetails(name="Compute Instance Run Command", desired_state="ENABLED"))
+              details = oci.core.models.UpdateInstanceDetails(
+                  agent_config=oci.core.models.UpdateInstanceAgentConfigDetails(
+                      is_management_disabled=False, is_monitoring_disabled=False,
+                      plugins_config=new_plugins))
+              compute.update_instance(inst.id, details)
+              print("Run Command plugin ENABLED kar diya")
+          else:
+              print("Run Command plugin pehle se ENABLED hai")
+          PY
