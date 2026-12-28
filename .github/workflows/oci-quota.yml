@@ -1,0 +1,67 @@
+name: OCI Quota Guardrail
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Create quota policy
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os
+          import oci
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"],
+                 "tenancy": os.environ["OCI_TENANCY_OCID"],
+                 "region": os.environ.get("OCI_REGION") or "ap-mumbai-1"}
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = os.environ["OCI_TENANCY_OCID"]
+          client = oci.limits.QuotasClient(cfg)
+          existing = client.list_quotas(tenancy).data
+          for q in existing:
+              print(f"existing quota name={q.name} statements={q.statements}")
+          if any(q.name == "always-free-guardrail" for q in existing):
+              print("quota pehle se lagi hai, dobara nahi banayi")
+          else:
+              statements = [
+                  "zero compute-core quotas in tenancy",
+                  "zero compute-memory quotas in tenancy",
+                  "set compute-core quota standard-a1-core-count to 2 in tenancy",
+                  "set compute-core quota standard-a1-core-regional-count to 2 in tenancy",
+                  "set compute-memory quota standard-a1-memory-count to 12 in tenancy",
+                  "set compute-memory quota standard-a1-memory-regional-count to 12 in tenancy",
+                  "set block-storage quota total-storage-gb to 200 in tenancy",
+              ]
+              details = oci.limits.models.CreateQuotaDetails(
+                  compartment_id=tenancy,
+                  name="always-free-guardrail",
+                  description="Always Free limit se upar resource banne se rok",
+                  statements=statements)
+              created = client.create_quota(details).data
+              print(f"quota ban gayi name={created.name}")
+              for s in created.statements:
+                  print(f"  {s}")
+          PY
