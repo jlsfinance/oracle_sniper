@@ -38,13 +38,16 @@ jobs:
           with open("/tmp/oci_key.pem", "w") as f:
               f.write(key)
           os.chmod("/tmp/oci_key.pem", 0o600)
-          raw = os.environ["SSH_PRIVATE_KEY"].replace("\\n", "\n").strip()
-          if "\n" not in raw:
-              body = raw.replace("-----BEGIN OPENSSH PRIVATE KEY-----", "").replace("-----END OPENSSH PRIVATE KEY-----", "").replace(" ", "")
-              lines = [body[i:i+70] for i in range(0, len(body), 70)]
-              raw = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END OPENSSH PRIVATE KEY-----\n"
+          import re
+          raw = os.environ["SSH_PRIVATE_KEY"]
+          print(f"chaabi lambai={len(raw)} line={raw.count(chr(10))+1}", flush=True)
+          body = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "", raw)
+          body = re.sub(r"-----END [A-Z ]*PRIVATE KEY-----", "", body)
+          body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
+          lines = [body[i:i+70] for i in range(0, len(body), 70)]
+          fixed = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END OPENSSH PRIVATE KEY-----\n"
           with open("/tmp/runner_key", "w") as f:
-              f.write(raw if raw.endswith("\n") else raw + "\n")
+              f.write(fixed)
           os.chmod("/tmp/runner_key", 0o600)
           cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
                  "fingerprint": os.environ["OCI_FINGERPRINT"],
