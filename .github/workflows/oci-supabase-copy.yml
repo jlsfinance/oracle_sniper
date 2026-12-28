@@ -39,7 +39,7 @@ jobs:
           sys_placeholder=0
           import os, re, subprocess, sys
           import oci
-          sys.excepthook=lambda t,v,b: print("Failure",t.__name__)
+          sys.excepthook=lambda t,v,b: print("Failure",t.__name__,b.tb_lineno,getattr(v,"status",0))
           key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
           open("/tmp/oci_key.pem","w").write(key); os.chmod("/tmp/oci_key.pem",0o600)
           raw = os.environ["SSH_PRIVATE_KEY"]
@@ -65,14 +65,14 @@ jobs:
 
           import datetime as dt
           print("VM",inst.shape_config.ocpus,inst.shape_config.memory_in_gbs)
-          r=subprocess.run(SSH+["bash -se"],input='set -eu\ncd ~/supabase-copy\nstat -c \'env_mode=%a\' .env\n. ./.env\ndocker compose exec -T -e PGPASSWORD="$POSTGRES_PASSWORD" db psql -XAtq -v ON_ERROR_STOP=1 -U supabase_admin postgres <<\'SQL\'\nselect \'pg=\'||current_setting(\'server_version_num\'), \'vector_public=\'||(to_regtype(\'public.vector\') is not null), \'tables=\'||count(*) from pg_tables where schemaname=\'public\';\nSQL\ndocker compose ps --status running -q |wc -l\ndf -BG --output=avail .|tail -1\nfree -m |awk \'/Mem:/{print "used_MB=" $3}\'\n',text=True,capture_output=True)
+          r=subprocess.run(SSH+["bash -se"],input='set -eu\ncd ~/supabase-copy\nstat -c \'env_mode=%a\' .env\n. ./.env\ndocker compose exec -T -e PGPASSWORD="$POSTGRES_PASSWORD" db psql -XAtq -v ON_ERROR_STOP=1 -U supabase_admin postgres <<\'SQL\'\nselect \'pg=\'||current_setting(\'server_version_num\'), \'vector_public=\'||(to_regtype(\'public.vector\') is not null), \'tables=\'||count(*) from pg_tables where schemaname=\'public\';\nSQL\ndocker compose ps --status running -q |wc -l\ndf -BG --output=avail .|tail -1\nfree -m |awk \'/Mem:/{print "used_MB=" $3}\'\ndocker inspect $(docker compose ps -q) |python3 -c \'import json,sys\nfor c in json.load(sys.stdin):\n p=[v for a in c["NetworkSettings"]["Ports"].values() if a for v in a]\n print("CHECK",c["Config"]["Labels"]["com.docker.compose.service"],c["State"].get("Health",{}).get("Status","running"),len(p),all(v["HostIp"]=="127.0.0.1" for v in p),"GOTRUE_DISABLE_SIGNUP=true" in c["Config"]["Env"])\'\necho CHECK dump_count $(find . /tmp -maxdepth 1 -name backup.dump |wc -l)\necho CHECK listeners $(ss -Hlnt |awk \'$4 !~ /^127\\.|^\\[::1\\]/ && $4 !~ /:22$/\'|wc -l)\n',text=True,capture_output=True)
           print(r.stdout,flush=True)
           if r.returncode: sys.exit("check failed")
           cfg["region"]=next(x.region_name for x in oci.identity.IdentityClient(cfg).list_region_subscriptions(comp).data if x.is_home_region)
-          for b in oci.budget.BudgetClient(cfg).list_budgets(comp).data.items:
-              print("budget",b.amount,b.reset_period,"spent",b.actual_spend)
+          for b in oci.budget.BudgetClient(cfg).list_budgets(comp).data:
+              print("budget",b.amount,b.reset_period,"spent",getattr(b,"actual_spend",None))
           now=dt.datetime.now(dt.timezone.utc)
-          q=oci.usage_api.models.RequestSummarizedUsagesDetails(tenant_id=comp,time_usage_started=now.replace(day=1,hour=0,minute=0,second=0,microsecond=0),time_usage_ended=now.replace(minute=0,second=0,microsecond=0),granularity="HOURLY",query_type="COST",group_by=["currency"])
+          q=oci.usage_api.models.RequestSummarizedUsagesDetails(tenant_id=comp,time_usage_started=now.replace(day=1,hour=0,minute=0,second=0,microsecond=0),time_usage_ended=now.replace(hour=0,minute=0,second=0,microsecond=0)+dt.timedelta(days=1),granularity="DAILY",query_type="COST",group_by=["currency"])
           a=oci.usage_api.UsageapiClient(cfg).request_summarized_usages(q).data.items
           print("cost",len(a),set(x.currency for x in a),sum(x.computed_amount or 0 for x in a))
           PY
