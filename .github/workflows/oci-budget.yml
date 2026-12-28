@@ -1,0 +1,51 @@
+name: OCI Budget Set
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Set budget amount
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os
+          import oci
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {"user": os.environ["OCI_USER_OCID"].strip(), "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+                 "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+                 "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip()}
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = os.environ["OCI_TENANCY_OCID"].strip()
+          budget = oci.budget.BudgetClient(cfg)
+          budgets = budget.list_budgets(tenancy).data
+          for b in budgets:
+              print(f"pehle: name={b.display_name} amount={b.amount} reset={b.reset_period}")
+          for b in budgets:
+              if b.display_name == "budget_alert":
+                  details = oci.budget.models.UpdateBudgetDetails(amount=0.3)
+                  updated = budget.update_budget(b.id, details).data
+                  print(f"baad me: name={updated.display_name} amount={updated.amount} reset={updated.reset_period}")
+          PY
