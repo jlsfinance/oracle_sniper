@@ -25,7 +25,7 @@ jobs:
           OCI_REGION: ${{ vars.OCI_REGION }}
         run: |
           python - <<'PY'
-          import os
+          import os, time
           import oci
           key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
           with open("/tmp/oci_key.pem", "w") as f:
@@ -78,4 +78,9 @@ jobs:
               print("Run Command plugin ENABLED kar diya")
           else:
               print("Run Command plugin pehle se ENABLED hai")
+          print("soft reboot bhej raha hun...")
+          compute.instance_action(inst.id, "SOFTRESET")
+          time.sleep(180)
+          state = compute.get_instance(inst.id).data.lifecycle_state
+          print(f"reboot ke baad state={state}")
           PY
