@@ -1,0 +1,128 @@
+name: OCI Read-Only Check
+
+# Public repo safety: secrets only, no pull_request trigger,
+# OCIDs/IPs/emails are never printed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Read-only OCI check
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os, datetime
+          import oci
+
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {
+              "user": os.environ["OCI_USER_OCID"],
+              "key_file": "/tmp/oci_key.pem",
+              "fingerprint": os.environ["OCI_FINGERPRINT"],
+              "tenancy": os.environ["OCI_TENANCY_OCID"],
+              "region": os.environ.get("OCI_REGION") or "ap-mumbai-1",
+          }
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          comp = os.environ["OCI_COMPARTMENT_OCID"]
+          tenancy = os.environ["OCI_TENANCY_OCID"]
+
+          compute = oci.core.ComputeClient(cfg)
+          block = oci.core.BlockstorageClient(cfg)
+
+          print("=== INSTANCES ===")
+          total_ocpu = 0.0
+          total_mem = 0.0
+          for inst in compute.list_instances(comp).data:
+              if inst.lifecycle_state in ("TERMINATED", "TERMINATING"):
+                  continue
+              sc = inst.shape_config
+              ocpu = sc.ocpus if sc else None
+              mem = sc.memory_in_gbs if sc else None
+              if ocpu: total_ocpu += ocpu
+              if mem: total_mem += mem
+              print(f"name={inst.display_name} shape={inst.shape} state={inst.lifecycle_state} "
+                    f"ocpu={ocpu} mem_gb={mem} ad={inst.availability_domain} "
+                    f"created={inst.time_created}")
+              for att in compute.list_boot_volume_attachments(
+                      inst.availability_domain, comp, instance_id=inst.id).data:
+                  bv = block.get_boot_volume(att.boot_volume_id).data
+                  print(f"  boot_volume_gb={bv.size_in_gbs} state={bv.lifecycle_state}")
+          print(f"TOTAL ocpu={total_ocpu} mem_gb={total_mem} (Always Free limit: 2 OCPU / 12 GB)")
+
+          print("=== BLOCK VOLUMES ===")
+          total_gb = 0
+          for vol in block.list_volumes(comp).data:
+              if vol.lifecycle_state in ("TERMINATED", "TERMINATING"):
+                  continue
+              total_gb += vol.size_in_gbs or 0
+              print(f"name={vol.display_name} gb={vol.size_in_gbs} state={vol.lifecycle_state}")
+          print(f"extra_block_volume_gb={total_gb} (boot samet kul limit 200 GB)")
+
+          print("=== COST (is mahina) ===")
+          try:
+              usage = oci.usage_api.UsageapiClient(cfg)
+              now = datetime.datetime.now(datetime.timezone.utc)
+              start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+              req = oci.usage_api.models.RequestSummarizedUsagesDetails(
+                  tenant_id=tenancy,
+                  time_usage_started=start,
+                  time_usage_ended=now,
+                  granularity="MONTHLY",
+                  query_type="COST",
+                  group_by=["service"],
+              )
+              items = usage.request_summarized_usages(req).data.items
+              total = 0.0
+              for it in items:
+                  amt = it.computed_amount or 0.0
+                  total += amt
+                  print(f"service={it.service} amount={amt} currency={it.currency}")
+              print(f"TOTAL_COST={total}")
+          except Exception as e:
+              print(f"cost check nahi hua: {type(e).__name__} {getattr(e, 'status', '')} {getattr(e, 'message', '')}")
+
+          print("=== BUDGETS ===")
+          try:
+              budget = oci.budget.BudgetClient(cfg)
+              budgets = budget.list_budgets(comp).data
+              if not budgets:
+                  print("koi budget/alert nahi laga hai")
+              for b in budgets:
+                  print(f"budget name={b.display_name} amount={b.amount} reset={b.reset_period}")
+          except Exception as e:
+              print(f"budget check nahi hua: {type(e).__name__} {getattr(e, 'status', '')}")
+
+          print("=== QUOTA POLICIES ===")
+          try:
+              identity = oci.identity.IdentityClient(cfg)
+              quotas = identity.list_quotas(tenancy).data
+              if not quotas:
+                  print("koi quota policy nahi lagi hai")
+              for q in quotas:
+                  print(f"quota name={q.name} statements={q.statements}")
+          except Exception as e:
+              print(f"quota check nahi hua: {type(e).__name__} {getattr(e, 'status', '')}")
+          PY
