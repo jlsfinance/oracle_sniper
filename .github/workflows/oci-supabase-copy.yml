@@ -69,7 +69,7 @@ jobs:
           IHN0b3JhZ2UgVE8gc3VwYWJhc2Vfc3RvcmFnZV9hZG1pbjsKQUxURVIgUk9MRSBzdXBhYmFzZV9hdXRoX2FkbWluIFNFVCBzZWFy
           Y2hfcGF0aCBUTyBhdXRoLCBleHRlbnNpb25zLCBwdWJsaWM7CkFMVEVSIFJPTEUgc3VwYWJhc2Vfc3RvcmFnZV9hZG1pbiBTRVQg
           c2VhcmNoX3BhdGggVE8gc3RvcmFnZSwgZXh0ZW5zaW9ucywgcHVibGljOwpTUUwKCmNhdCA+IGRvY2tlci1jb21wb3NlLnltbCA8
-          PCdZQU1MJwpzZXJ2aWNlczoKICBkYjoKICAgIGltYWdlOiBzdXBhYmFzZS9wb3N0Z3JlczoxNS44LjEuMDg1CiAgICBjb250YWlu
+          PCdZQU1MJwpzZXJ2aWNlczoKICBkYjoKICAgIGltYWdlOiBzdXBhYmFzZS9wb3N0Z3JlczoxNy42LjEuMDg1CiAgICBjb250YWlu
           ZXJfbmFtZTogc3VwYWJhc2UtZGIKICAgIHJlc3RhcnQ6IHVubGVzcy1zdG9wcGVkCiAgICBlbnZpcm9ubWVudDoKICAgICAgIyBJ
           cyBpbWFnZSBtZSBzdXBlcnVzZXIgcG9zdGdyZXMgbmFoaSwgc3VwYWJhc2VfYWRtaW4gaGFpLgogICAgICAjIFBPU1RHUkVTX1VT
           RVIgc2lyZiBwZWhsaSBiYWFyIChraGFhbGkgdm9sdW1lKSBpbml0IHBhciBsYWd0YSBoYWk7CiAgICAgICMgcHVyYW5lIGFhZGhl
@@ -385,7 +385,7 @@ jobs:
               dburl=os.environ.get("SUPABASE_DB_URL","").strip()
               if not dburl: sys.exit("SUPABASE_DB_URL secret nahi hai - pehle GitHub secret banao")
               print("asal project ka backup le raha hun (sirf padhna hai)...")
-              run(["docker","run","--rm","-e",f"PGCONN={dburl}","-v","/tmp:/out","postgres:15","bash","-c",
+              run(["docker","run","--rm","-e",f"PGCONN={dburl}","-v","/tmp:/out","postgres:17","bash","-c",
                    "pg_dump \"$PGCONN\" -Fc --schema=public --schema=auth --schema=storage -f /out/backup.dump && "
                    "psql \"$PGCONN\" -tA -c \"SELECT format('SELECT %L || chr(32) || count(*) FROM public.%I;', tablename, tablename) FROM pg_tables WHERE schemaname='public' ORDER BY 1\" | psql \"$PGCONN\" -tA | sort > /out/source-counts.txt && "
                    "ls -lh /out/backup.dump | awk '{print \"backup size:\", $5}' && wc -l < /out/source-counts.txt"])
