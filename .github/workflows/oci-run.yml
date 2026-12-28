@@ -66,7 +66,7 @@ jobs:
           print("command bhej diya, intezaar...")
           for _ in range(140):
               time.sleep(10)
-              execs = agent.list_instance_agent_command_executions(instance_agent_command_id=cmd.id, compartment_id=tenancy).data
+              execs = agent.list_instance_agent_command_executions(inst.id, instance_agent_command_id=cmd.id, compartment_id=tenancy).data
               state = execs[0].lifecycle_state if execs else "PENDING"
               if state in ("SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELED"):
                   print(f"state={state}")
