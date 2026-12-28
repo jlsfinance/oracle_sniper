@@ -105,8 +105,9 @@ jobs:
                           if line.startswith(('RESULT ','CHECK ','pg=','used_MB=','env_mode=')): print(line)
                       if r.returncode:
                           print("RESULT diagnostics",[m for m in ["password authentication failed","permission denied","server version mismatch","does not exist","already exists","invalid snapshot","could not","connection refused","timeout","failed to resolve","not found","syntax error","cannot drop","depends on","Permission denied","invalid","out of memory","no space","connection to server"] if m in r.stderr]); sys.exit("Failed "+cmd[0])
-                  safe(['docker','run','--rm','-i','-e','DB','-e','PGOPTIONS=-c default_transaction_read_only=on','-v',folder+':/out','postgres:17','bash','-se'],SOURCE,env)
+                  safe(['docker','run','--rm','--user',str(os.getuid())+':'+str(os.getgid()),'-i','-e','DB','-e','PGOPTIONS=-c default_transaction_read_only=on','-v',folder+':/out','postgres:17','bash','-se'],SOURCE,env)
                   files=[folder+'/'+s for s in ('backup.dump','counts','extra')]
+                  assert all(os.access(f,os.R_OK) for f in files)
                   print('RESULT bytes',os.stat(files[0]).st_size)
                   safe(SSH+['chmod 700 ~/supabase-copy'])
                   safe(SCP+files+[f'ubuntu@{ip}:supabase-copy/'])
