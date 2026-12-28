@@ -32,23 +32,27 @@ jobs:
           SCRIPT: ${{ inputs.script }}
         run: |
           python - <<'PY'
-          import os, subprocess, time
+          import os, re, subprocess
           import oci
-          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          raw_oci = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
           with open("/tmp/oci_key.pem", "w") as f:
-              f.write(key)
+              f.write(raw_oci)
           os.chmod("/tmp/oci_key.pem", 0o600)
-          import re
-          raw = os.environ["SSH_PRIVATE_KEY"]
-          print(f"chaabi lambai={len(raw)} line={raw.count(chr(10))+1}", flush=True)
-          body = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "", raw)
+          m = re.search(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----", raw_oci)
+          header = m.group(1) if m else "PRIVATE KEY"
+          body = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "", raw_oci)
           body = re.sub(r"-----END [A-Z ]*PRIVATE KEY-----", "", body)
           body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
-          lines = [body[i:i+70] for i in range(0, len(body), 70)]
-          fixed = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END OPENSSH PRIVATE KEY-----\n"
-          with open("/tmp/runner_key", "w") as f:
+          lines = [body[i:i+64] for i in range(0, len(body), 64)]
+          fixed = f"-----BEGIN {header}-----\n" + "\n".join(lines) + f"\n-----END {header}-----\n"
+          with open("/tmp/oci_ssh_key", "w") as f:
               f.write(fixed)
-          os.chmod("/tmp/runner_key", 0o600)
+          os.chmod("/tmp/oci_ssh_key", 0o600)
+          cmd = ["ssh-keygen", "-y", "-f", "/tmp/oci_ssh_key"]
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cmd += ["-P", os.environ["OCI_KEY_PASSPHRASE"]]
+          derived = subprocess.run(cmd, capture_output=True, text=True)
+          print(f"OCI chaabi se bani public key: {derived.stdout.strip() or derived.stderr.strip()}", flush=True)
           cfg = {"user": os.environ["OCI_USER_OCID"], "key_file": "/tmp/oci_key.pem",
                  "fingerprint": os.environ["OCI_FINGERPRINT"],
                  "tenancy": os.environ["OCI_TENANCY_OCID"],
@@ -60,22 +64,18 @@ jobs:
           compute = oci.core.ComputeClient(cfg)
           network = oci.core.VirtualNetworkClient(cfg)
           inst = [i for i in compute.list_instances(tenancy).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
-          derived = subprocess.run(["ssh-keygen", "-y", "-f", "/tmp/runner_key"], capture_output=True, text=True)
-          print(f"secret se bani public key: {derived.stdout.strip() or derived.stderr.strip()}", flush=True)
           meta_pub = (inst.metadata or {}).get("ssh_authorized_keys", "(metadata me nahi hai)")
           print(f"instance metadata public key: {meta_pub}", flush=True)
           vnic_id = compute.list_vnic_attachments(tenancy, instance_id=inst.id).data[0].vnic_id
           ip = network.get_vnic(vnic_id).data.public_ip
           script = os.environ["SCRIPT"]
-          for user in ("ubuntu", "opc"):
-              r = subprocess.run(["ssh", "-i", "/tmp/runner_key", "-o", "StrictHostKeyChecking=accept-new",
-                                  "-o", "ConnectTimeout=15", "-o", "BatchMode=yes", f"{user}@{ip}", script],
-                                 capture_output=True, text=True, timeout=1200)
-              if r.returncode == 0:
-                  print(f"user={user} safal:")
-                  print(r.stdout)
-                  break
-              print(f"user={user} fail: {r.stderr.strip()[:200]}", flush=True)
+          r = subprocess.run(["ssh", "-i", "/tmp/oci_ssh_key", "-o", "StrictHostKeyChecking=accept-new",
+                              "-o", "ConnectTimeout=15", "-o", "BatchMode=yes", f"ubuntu@{ip}", script],
+                             capture_output=True, text=True, timeout=1200)
+          if r.returncode == 0:
+              print("user=ubuntu OCI chaabi se safal:")
+              print(r.stdout)
           else:
+              print(f"user=ubuntu OCI chaabi se fail: {r.stderr.strip()[:300]}", flush=True)
               raise SystemExit("SSH nahi hua")
           PY
