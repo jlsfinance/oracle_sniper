@@ -1,4 +1,4 @@
-name: Oracle account verification
+name: Oracle connector comparison
 on:
   workflow_dispatch:
 permissions: {}
@@ -11,11 +11,63 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Compile v3.2.62 upload method
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://codeload.github.com/jlsfinance/TALLYONMOB/tar.gz/af08262feb906ff3515ba157ee43b4436b899b7c | tar xz --strip-components=1 --wildcards '*/tally-windows-sync/Services/ApiClient.cs' '*/tally-windows-sync/Services/PostgrestBatchSerializer.cs' '*/tally-windows-sync/Models/SyncModels.cs'
+          mkdir probe
+          echo '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3"/></ItemGroup></Project>' >probe/probe.csproj
+          cat >mock_connector.py <<'END'
+          """Send only synthetic data through the loopback test gateway."""
+          import json, re, urllib.request, urllib.error
+          def payload(batch,updated=False):
+              return [{'id':i,'batch':batch,'kind':kind,'amount':n+(10 if updated and kind=='voucher' else 0)}
+                      for i,(kind,n) in enumerate([('party',0),('ledger',2500),('stock',4),('voucher',1000)],1)]
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          def send(table,rows):
+              assert re.fullmatch('probe_[a-f0-9]{20}',table)
+              req=urllib.request.Request('http://127.0.0.1:19284/rest/v1/'+table+'?on_conflict=id',
+                data=json.dumps(rows).encode(),headers={'Content-Type':'application/json','apikey':'oracle-private-client','Authorization':'Bearer oracle-private-client','Prefer':'resolution=merge-duplicates,return=minimal'})
+              with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect).open(req,timeout=12) as r:
+                  assert r.status in (201,204) and 'text/html' not in r.headers.get('Content-Type','')
+                  return r.status
+          END
+          cat >probe/Program.cs <<'END'
+          using Newtonsoft.Json;
+          using TallySyncApp.Services;
+          var table = args[0];
+          var batch = JsonConvert.DeserializeObject<List<Dictionary<string,object>>>(Console.ReadToEnd());
+          var client = new ApiClient("http://127.0.0.1:19284","oracle-private-client");
+          if (!await client.Probe(table,batch!)) Environment.Exit(1);
+          END
+          cat >extract.py <<'END'
+          from pathlib import Path
+          base=Path('tally-windows-sync')
+          s=(base/'Services/ApiClient.cs').read_text(encoding='utf-8-sig')
+          m=(base/'Models/SyncModels.cs').read_text(encoding='utf-8-sig')
+          def block(text,anchor):
+           i=text.index(anchor)
+           return text[i:text.index('\n        }',i)+10]
+          client=s[:s.index('        /// <summary>\n        /// Test connection')].replace(' : IDisposable','')+block(s,'        private async Task<ApiResponse<T>> UpsertAsync')+"""
+          public async Task<bool> Probe(string table,object rows) => (await UpsertAsync<object>(table, rows)).Success;
+          }
+          internal static class SyncLogger {public static void Log(string ignored){}}
+          }
+          namespace TallySyncApp.Models {
+          """+m[m.index('    public class ApiResponse<T>'):m.index('\n    }',m.index('    public class ApiResponse<T>'))+6]+'\n}'
+          Path('probe/Client.cs').write_text(client)
+          Path('probe/PostgrestBatchSerializer.cs').write_bytes((base/'Services/PostgrestBatchSerializer.cs').read_bytes())
+          END
+          python3 extract.py
+          dotnet build probe -c Release
       - name: Install OCI SDK
         run: python3 -m venv /tmp/test-env && /tmp/test-env/bin/pip install -q oci
-      - name: Verify account links
+      - name: Compare connector writes
         env:
-          DB: ${{ secrets.SUPABASE_DB_URL }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -59,64 +111,56 @@ jobs:
           inst = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
           vnic_id = compute.list_vnic_attachments(comp, instance_id=inst.id).data[0].vnic_id
           ip = network.get_vnic(vnic_id).data.public_ip
+          import secrets,json,urllib.request,urllib.error
+          from mock_connector import send,payload,NoRedirect
           assert inst.shape=='VM.Standard.A1.Flex'
-          ssh=['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15',f'ubuntu@{ip}']
-          def query(statement,expected=False):
+          table='probe_'+secrets.token_hex(10)
+          batch=secrets.token_hex(18)
+          ssh=['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15']
+          host=f'ubuntu@{ip}'
+          def sql(q):
               cmd="""cd ~/supabase-copy && docker compose exec -T db sh -ec 'export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -XqAt -v ON_ERROR_STOP=1 -U supabase_admin postgres'"""
-              r=subprocess.run(ssh+[cmd],input=statement+'\n',text=True,capture_output=True,timeout=90)
+              r=subprocess.run(ssh+[host,cmd],input=q+'\n',text=True,capture_output=True,timeout=45)
               if r.returncode:
-                  if expected and 'syncora_private.whatsapp_links' in r.stderr and 'does not exist' in r.stderr: return 'missing'
-                  print('FAIL',[x for x in ('permission denied','does not exist','syntax error','already exists','violates','division by zero','duplicate','invalid input') if x in r.stderr])
+                  print('CHECK sql',[x for x in ('permission denied','does not exist','syntax error','violates','invalid input') if x in r.stderr])
                   sys.exit(1)
               return r.stdout.strip()
-          prev=query("BEGIN READ ONLY; SET LOCAL ROLE authenticated; SELECT public.my_whatsapp_link() IS NULL; ROLLBACK;",True)
-          print('VERIFY missing_relation',prev=='missing',flush=True)
-          missing=query("SELECT to_regclass('syncora_private.whatsapp_links') IS NULL;")=='t'
-          if missing:
-              assert prev=='missing'
-              assert 'pfqmqpboomwtxgyfqnsn' in os.environ['DB']
-              src="""BEGIN READ ONLY;
-          COPY (select user_id,subject,phone,verified_at from syncora_private.whatsapp_links where verified_at is not null and phone is not null) TO STDOUT;
-          ROLLBACK;"""
-              result=subprocess.run(['docker','run','--rm','-i','-e','DB','-e','PGOPTIONS=-c default_transaction_read_only=on','postgres:17','sh','-ec','exec psql "$DB" -XqAt -v ON_ERROR_STOP=1'],input=src,text=True,capture_output=True,timeout=150)
-              assert result.returncode==0
-              rows=result.stdout.splitlines()
-              assert len(rows)==4 and all(re.fullmatch(r'[a-f0-9-]{36}\t[A-Za-z0-9_-]{43}\t\+[1-9][0-9]{7,14}\t[0-9 +:.-]+',x) for x in rows)
-              print('VERIFY verified_source_count',len(rows),flush=True)
-              ddl="""
-          BEGIN;
-          CREATE SCHEMA IF NOT EXISTS syncora_private;
-          CREATE TEMP TABLE bindings(user_id uuid,subject text,phone text,verified_at timestamptz) ON COMMIT DROP;
-          COPY bindings FROM STDIN;
-          """+result.stdout+"\\.\n"+"""
-          CREATE TABLE syncora_private.whatsapp_links (
-           user_id uuid primary key references auth.users(id) on delete cascade,
-           subject text unique not null check(length(subject)=43),
-           phone text unique check(phone ~ '^[+][1-9][0-9]{7,14}$'),
-           verified_at timestamptz);
-          ALTER TABLE syncora_private.whatsapp_links ENABLE ROW LEVEL SECURITY;
-          REVOKE ALL ON syncora_private.whatsapp_links FROM PUBLIC,anon,authenticated,service_role;
-          INSERT INTO syncora_private.whatsapp_links SELECT b.* FROM bindings b JOIN auth.users u ON u.id=b.user_id;
-          SELECT 1/count(*) FROM syncora_private.whatsapp_links;
-          NOTIFY pgrst,'reload schema';
-          COMMIT;
-          """
-              query(ddl)
-          test=r"""
-          BEGIN READ ONLY;
-          SELECT count(*) FROM syncora_private.whatsapp_links;
-          SELECT format('SET LOCAL ROLE authenticated; SET LOCAL "request.jwt.claim.sub" = %L; SELECT public.my_whatsapp_link() = %L; RESET ROLE;',user_id::text,right(phone,4)) FROM syncora_private.whatsapp_links
-          \gexec
-          SET LOCAL ROLE authenticated;
-          SET LOCAL "request.jwt.claim.sub"='00000000-0000-0000-0000-000000000000';
-          SELECT public.my_whatsapp_link() IS NULL;
-          RESET ROLE;
-          SELECT NOT has_table_privilege('authenticated','syncora_private.whatsapp_links','SELECT') AND NOT has_function_privilege('anon','public.my_whatsapp_link()','EXECUTE');
-          SELECT count(*) FROM pg_tables WHERE schemaname='public' AND rowsecurity;
-          ROLLBACK;
-          """
-          values=query(test).splitlines()
-          n=int(values[0])
-          print('VERIFY target_count',n,'matches',values[1:n+1].count('t'),'unlinked',values[-3]=='t','permissions',values[-2]=='t','rls',int(values[-1]))
-          assert n>0 and values[1:]==['t']*(n+2)+['106']
+          req=urllib.request.Request('https://api.tallyonmob.com/rest/v1/'+table+'?on_conflict=id',data=json.dumps(payload(batch)).encode(),headers={'Content-Type':'application/json'})
+          try:
+              urllib.request.build_opener(NoRedirect).open(req,timeout=15)
+          except urllib.error.HTTPError as e:
+              print('CHECK external',e.code,'login',urllib.parse.urlsplit(e.headers.get('Location','')).hostname=='tallyonmob.cloudflareaccess.com',flush=True)
+          assert sql(f"select to_regclass('public.{table}') is null;")=='t'
+          fw=subprocess.Popen(ssh+['-o','ExitOnForwardFailure=yes','-N','-L','127.0.0.1:19284:127.0.0.1:18443',host],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          try:
+              sql(f"""BEGIN;
+              CREATE TABLE public.{table}(id integer PRIMARY KEY check(id between 1 and 4),batch text not null,kind text not null check(kind in ('party','ledger','stock','voucher')),amount int not null check(amount between 0 and 2500));
+              REVOKE ALL ON public.{table} FROM PUBLIC,anon,authenticated,service_role;
+              ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;
+              CREATE POLICY probe ON public.{table} FOR ALL TO anon USING(batch='{batch}') WITH CHECK(batch='{batch}');
+              GRANT SELECT,INSERT,UPDATE ON public.{table} TO anon;
+              NOTIFY pgrst,'reload schema'; COMMIT;""")
+              time.sleep(3)
+              assert fw.poll() is None
+              matched=0
+              for name in ('release','mock'):
+                  for step in ('insert','repeat','update'):
+                      rows=payload(batch,step=='update')
+                      if name=='release':
+                          r=subprocess.run(['dotnet','probe/bin/Release/net8.0/probe.dll',table],input=json.dumps(rows),text=True,capture_output=True,timeout=40)
+                          status=r.returncode
+                      else:
+                          try: status=send(table,rows)
+                          except urllib.error.HTTPError as e: status=e.code
+                      actual=sql(f"SELECT coalesce(json_agg(a ORDER BY id),'[]') FROM public.{table} a;")
+                      result=json.loads(actual)
+                      print('CHECK',name,step,'status',status,'count',len(result),'exact',result==rows,flush=True)
+                      if result!=rows:break
+                      matched+=int(status in (0,201,204))
+                  sql(f'TRUNCATE public.{table};')
+          finally:
+              fw.terminate()
+              sql(f"DROP TABLE IF EXISTS public.{table}; NOTIFY pgrst,'reload schema';")
+              print('CHECK removed',sql(f"select to_regclass('public.{table}') is null;")=='t',flush=True)
+          assert matched==6
           PY
