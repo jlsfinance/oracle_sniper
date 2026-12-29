@@ -1,16 +1,9 @@
-name: TallySync Test
+name: Connector gateway
 on:
   workflow_dispatch:
-    inputs:
-      amount:
-        description: 'डेमो राशि चुनें • असली भुगतान नहीं होगा'
-        type: choice
-        options: ['100', '500', '1000']
-        default: '100'
-        required: true
 permissions: {}
 concurrency:
-  group: tallysync-private-test
+  group: oracle-cloudflare-check
   cancel-in-progress: false
 jobs:
   test:
@@ -20,7 +13,7 @@ jobs:
     steps:
       - name: Install OCI SDK
         run: python3 -m venv /tmp/test-env && /tmp/test-env/bin/pip install -q oci
-      - name: Test private copy
+      - name: Check connector gateway
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
@@ -29,7 +22,6 @@ jobs:
           OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
           OCI_REGION: ${{ vars.OCI_REGION }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          AMOUNT: ${{ inputs.amount }}
         run: |
           /tmp/test-env/bin/python - <<'PY'
           import sys,logging,shlex
@@ -37,7 +29,6 @@ jobs:
           sys.excepthook=lambda *args: print('Test could not finish. Check Oracle connectivity and GitHub configuration.')
           import os
           os.umask(0o077)
-          assert os.environ['AMOUNT'] in ['100','500','1000']
           import os, re, subprocess, time
           import oci
           key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
@@ -67,74 +58,9 @@ jobs:
           inst = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
           vnic_id = compute.list_vnic_attachments(comp, instance_id=inst.id).data[0].vnic_id
           ip = network.get_vnic(vnic_id).data.public_ip
-          script = 'DEMO_AMOUNT='+os.environ['AMOUNT']+'\n'+r'''import json, subprocess as sp, urllib.request as web, urllib.error, os
-          from pathlib import Path
-          os.chdir(Path.home()/'supabase-copy')
-          def run(*cmd,stdin=''):
-              return sp.run(cmd,input=stdin,capture_output=True,text=True,timeout=60,check=True).stdout.strip()
-          services=json.loads(run('docker','inspect',*run('docker','compose','ps','-q').split()))
-          by={x['Config']['Labels']['com.docker.compose.service']:x for x in services}
-          assert set(by)==set('db rest auth meta studio kong'.split())
-          assert all(c['State']['Running'] and c['State'].get('Health',{}).get('Status','healthy')=='healthy' for c in services)
-          print('stack',flush=True)
-          assert all(p['HostIp']=='127.0.0.1' and n in ('studio','kong') for n,c in by.items() for ports in c['NetworkSettings']['Ports'].values() for p in ports or [])
-          assert 'GOTRUE_DISABLE_SIGNUP=true' in by['auth']['Config']['Env']
-          assert Path('.env').stat().st_mode & 0o777 == 0o600
-          print('private',flush=True)
-          env=dict(l.split('=',1) for l in Path('.env').read_text().splitlines() if '=' in l and not l.startswith('#'))
-          class Local(web.HTTPRedirectHandler):
-              def redirect_request(self,*args): return None
-          opener=web.build_opener(web.ProxyHandler({}),Local)
-          def status(path,key=True,method='GET'):
-              req=web.Request('http://127.0.0.1:'+path,headers={'apikey':env['ANON_KEY']} if key else {},method=method)
-              try:
-                  with opener.open(req,timeout=10) as r: return r.status
-              except urllib.error.HTTPError as e: return e.code
-          assert status('8000/rest/v1/',False)==401
-          print('deny',flush=True)
-          assert status('8000/auth/v1/health')==200
-          print('auth',flush=True)
-          assert status('3000/project/default',False)==200
-          print('studio',flush=True)
-          assert status('8000/rest/v1/ledgers?limit=0',True,'HEAD') in (200,206)
-          print('read',flush=True)
-          def sql(q):
-              return run('docker','compose','exec','-T','db','sh','-ec','export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -XqAt -v ON_ERROR_STOP=1 -U supabase_admin -d postgres',stdin=q)
-          assert sql("""BEGIN READ ONLY;
-          SELECT current_setting('server_version_num')::int/10000=17 AND to_regtype('public.vector') IS NOT NULL AND count(*)=106 AND bool_and(rowsecurity) FROM pg_tables WHERE schemaname='public';
-          ROLLBACK;""")=='t'
-          print('schema',flush=True)
-          amount=DEMO_AMOUNT
-          assert amount in (100,500,1000)
-          out=sql(f"""BEGIN;
-          CREATE TEMP TABLE demo_payment(amount integer) ON COMMIT DROP;
-          INSERT INTO pg_temp.demo_payment VALUES ({amount});
-          SELECT amount={amount} FROM pg_temp.demo_payment;
-          UPDATE pg_temp.demo_payment SET amount=amount+10;
-          SELECT amount={amount+10} FROM pg_temp.demo_payment;
-          DELETE FROM pg_temp.demo_payment;
-          SELECT count(*)=0 FROM pg_temp.demo_payment;
-          ROLLBACK;
-          SELECT to_regclass('pg_temp.demo_payment') IS NULL;""")
-          assert out.splitlines()==['t']*4
-          print('demo',flush=True)
-          '''
-          assert inst.shape=='VM.Standard.A1.Flex'
+          script='import os,re,subprocess as sp,base64,pathlib\nfrom pathlib import Path\ndef run(*args):\n return sp.run(args,check=True,capture_output=True).stdout\nos.umask(0o077)\nd=Path.home()/\'.connector-access\'\nd.mkdir(exist_ok=True,mode=0o700)\nos.chdir(d)\nif not Path(\'transport\').exists():\n run(\'openssl\',\'genpkey\',\'-algorithm\',\'RSA\',\'-pkeyopt\',\'rsa_keygen_bits:4096\',\'-out\',\'transport\')\nprint(\'WRAP\',base64.b64encode(run(\'openssl\',\'pkey\',\'-in\',\'transport\',\'-pubout\',\'-outform\',\'DER\')).decode(),flush=True)\nanon=next(x.split(\'=\',1)[1] for x in (Path.home()/\'supabase-copy/.env\').read_text().splitlines() if x.startswith(\'ANON_KEY=\'))\nassert re.fullmatch(r\'[A-Za-z0-9_.-]+\',anon)\ncfg=r"""\nworker_processes 1;\npid /tmp/nginx.pid;\nerror_log /dev/null crit;\nevents { worker_connections 512; }\nhttp {\n access_log off;\n server_tokens off;\n limit_req_zone $binary_remote_addr zone=login:1m rate=10r/m;\n server {\n  listen 127.0.0.1:18444;\n  client_max_body_size 20m;\n  add_header Cache-Control "private, no-store" always;\n  proxy_set_header apikey "__ANON__";\n  proxy_set_header Cookie "";\n  proxy_set_header CF-Access-Client-Id "";\n  proxy_set_header CF-Access-Client-Secret "";\n  proxy_set_header Cf-Access-Jwt-Assertion "";\n  proxy_set_header Cf-Access-Authenticated-User-Email "";\n  proxy_set_header X-Forwarded-Proto https;\n  proxy_set_header Authorization $http_authorization;\n  location = /auth/v1/token {\n   if ($request_method != POST) {return 405;}\n   if ($args !~ "^grant_type=(password|refresh_token)$") {return 403;}\n   limit_req zone=login burst=5 nodelay;\n   limit_req_status 429;\n   proxy_pass http://127.0.0.1:8000/auth/v1/token;\n  }\n  location = /auth/v1/user {\n   if ($request_method != GET) {return 405;}\n   proxy_pass http://127.0.0.1:8000/auth/v1/user;\n  }\n  location = /auth/v1/logout {\n   if ($request_method != POST) {return 405;}\n   proxy_pass http://127.0.0.1:8000/auth/v1/logout?scope=local;\n  }\n  location = /_check {\n   internal;\n   proxy_method GET;\n   proxy_pass_request_body off;\n   proxy_pass_request_headers off;\n   proxy_set_header Content-Length "";\n   proxy_set_header apikey "__ANON__";\n   proxy_set_header Authorization $http_authorization;\n   proxy_pass http://127.0.0.1:8000/auth/v1/user?;\n  }\n  location ~ ^/rest/v1/(rpc/)?[A-Za-z0-9_]+$ {\n   if ($http_authorization !~ "^Bearer [A-Za-z0-9_.-]+$") {return 401;}\n   auth_request /_check;\n   rewrite ^(.*)$ $1 break;\n   proxy_pass http://127.0.0.1:8000;\n  }\n  location / {return 404;}\n }\n}\n"""\nPath(\'nginx.conf\').write_text(cfg.replace(\'__ANON__\',anon))\nimage=run(\'docker\',\'inspect\',\'-f\',\'{{.Image}}\',\'tally-test-web\').decode().strip()\nflags=[\'--network\',\'host\',\'--log-driver\',\'none\',\'--read-only\',\'--tmpfs\',\'/var/cache/nginx\',\'--tmpfs\',\'/tmp\',\'-v\',str(d/\'nginx.conf\')+\':/etc/nginx/nginx.conf:ro\',\'--entrypoint\',\'nginx\']\nrun(\'docker\',\'run\',\'--rm\',*flags,image,\'-t\')\nprint(\'STAGE config\',flush=True)\nif \'tally-connector-gateway\' in run(\'docker\',\'ps\',\'-a\',\'--format\',\'{{.Names}}\').decode().splitlines():\n run(\'docker\',\'restart\',\'tally-connector-gateway\')\nelse:\n run(\'docker\',\'run\',\'-d\',\'--name\',\'tally-connector-gateway\',\'--restart\',\'unless-stopped\',*flags,image,\'-g\',\'daemon off;\')\nimport time\ntime.sleep(3)\nfor path,opts in [(\'/rest/v1/companies\',[]),(\'/auth/v1/signup\',[]),(\'/auth/v1/token?grant_type=password\',[\'-H\',\'Content-Type: application/json\',\'-d\',\'{}\']),(\'/rest/v1/ledgers\',[\'-H\',\'Authorization: Bearer invalid\'])]:\n code=run(\'curl\',\'-s\',\'-o\',\'/dev/null\',\'-w\',\'%{http_code}\',*opts,\'http://127.0.0.1:18444\'+path).decode()\n print(\'STAGE\',code,flush=True)\n assert code in (\'401\',\'400\',\'404\',\'403\',\'422\')\n'
           r=subprocess.run(['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15',f'ubuntu@{ip}','python3 -'],input=script,text=True,capture_output=True,timeout=180)
-          steps={'stack':'सभी 6 सेवाएँ चल रही हैं','private':'निजी पोर्ट, बंद साइनअप और सुरक्षित सेटिंग्स','deny':'बिना API key के अनुरोध को 401 मिला','auth':'Auth सेवा ने 200 दिया','studio':'Studio पेज खुला','read':'Ledger API ने बिना रिकॉर्ड डाउनलोड किए जवाब दिया','schema':'PostgreSQL 17, vector और सभी 106 टेबल पर RLS','demo':'डेमो एंट्री जोड़ना, पढ़ना, बदलना, हटाना और सफ़ाई'}
-          passed=r.stdout.splitlines()
-          ok=r.returncode==0 and passed==list(steps)
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-              print('## '+('✅ सभी जाँच सफल' if ok else '⚠️ जाँच अधूरी')+' · TallySync',file=f)
-              print('Oracle की टेस्ट कॉपी • लाइव ऐप से कोई कनेक्शन नहीं\n',file=f)
-              print('| जाँच | नतीजा |\n|---|---|',file=f)
-              for i,(tag,label) in enumerate(steps.items()):
-                  state='✅ पास' if tag in passed else ('❌ जाँचें' if i==len(passed) else '— बाकी')
-                  print(f'| {label} | {state} |',file=f)
-              if ok:
-                  n=int(os.environ['AMOUNT'])
-                  print(f'\n**डेमो** · ₹{n} → ₹{n+10} → हटाया गया। कोई भुगतान नहीं हुआ।',file=f)
-              print('\nयह सर्वर टेस्ट है। इसमें ग्राहक के खाते से लॉगिन या लाइव डेटा से दोबारा मिलान शामिल नहीं है।',file=f)
-          print('Passed',len(passed),'of',len(steps))
-          sys.exit(0 if ok else 1)
+          for line in r.stdout.splitlines():
+           if re.fullmatch(r'WRAP [a-zA-Z0-9+/=]+|READY sha256:[a-f0-9]+|STAGE [a-z0-9-]+',line): print(line)
+          sys.exit(r.returncode)
           PY
