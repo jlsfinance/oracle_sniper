@@ -1,0 +1,140 @@
+name: TallySync Test
+on:
+  workflow_dispatch:
+    inputs:
+      amount:
+        description: 'डेमो राशि चुनें • असली भुगतान नहीं होगा'
+        type: choice
+        options: ['100', '500', '1000']
+        default: '100'
+        required: true
+permissions: {}
+concurrency:
+  group: tallysync-private-test
+  cancel-in-progress: false
+jobs:
+  test:
+    name: Oracle copy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install OCI SDK
+        run: python3 -m venv /tmp/test-env && /tmp/test-env/bin/pip install -q oci
+      - name: Test private copy
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          AMOUNT: ${{ inputs.amount }}
+        run: |
+          /tmp/test-env/bin/python - <<'PY'
+          import sys,logging,shlex
+          logging.disable(logging.CRITICAL)
+          sys.excepthook=lambda *args: print('Test could not finish. Check Oracle connectivity and GitHub configuration.')
+          import os
+          os.umask(0o077)
+          assert os.environ['AMOUNT'] in ['100','500','1000']
+          import os, re, subprocess, time
+          import oci
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          raw = os.environ["SSH_PRIVATE_KEY"]
+          body = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "", raw)
+          body = re.sub(r"-----END [A-Z ]*PRIVATE KEY-----", "", body)
+          body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
+          lines = [body[i:i+70] for i in range(0, len(body), 70)]
+          fixed = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END OPENSSH PRIVATE KEY-----\n"
+          with open("/tmp/runner_key", "w") as f:
+              f.write(fixed)
+          os.chmod("/tmp/runner_key", 0o600)
+          cfg = {"user": os.environ["OCI_USER_OCID"].strip(), "key_file": "/tmp/oci_key.pem",
+                 "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+                 "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+                 "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip()}
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = os.environ["OCI_TENANCY_OCID"].strip()
+          comp = (os.environ.get("OCI_COMPARTMENT_OCID") or "").strip() or tenancy
+          compute = oci.core.ComputeClient(cfg)
+          network = oci.core.VirtualNetworkClient(cfg)
+          inst = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
+          vnic_id = compute.list_vnic_attachments(comp, instance_id=inst.id).data[0].vnic_id
+          ip = network.get_vnic(vnic_id).data.public_ip
+          script = 'DEMO_AMOUNT='+os.environ['AMOUNT']+'\n'+r'''import json, subprocess as sp, urllib.request as web, urllib.error, os
+          from pathlib import Path
+          os.chdir(Path.home()/'supabase-copy')
+          def run(*cmd,stdin=''):
+              return sp.run(cmd,input=stdin,capture_output=True,text=True,timeout=60,check=True).stdout.strip()
+          services=json.loads(run('docker','inspect',*run('docker','compose','ps','-q').split()))
+          by={x['Config']['Labels']['com.docker.compose.service']:x for x in services}
+          assert set(by)==set('db rest auth meta studio kong'.split())
+          assert all(c['State']['Running'] and c['State'].get('Health',{}).get('Status','healthy')=='healthy' for c in services)
+          print('stack',flush=True)
+          assert all(p['HostIp']=='127.0.0.1' and n in ('studio','kong') for n,c in by.items() for ports in c['NetworkSettings']['Ports'].values() for p in ports or [])
+          assert 'GOTRUE_DISABLE_SIGNUP=true' in by['auth']['Config']['Env']
+          assert Path('.env').stat().st_mode & 0o777 == 0o600
+          print('private',flush=True)
+          env=dict(l.split('=',1) for l in Path('.env').read_text().splitlines() if '=' in l and not l.startswith('#'))
+          class Local(web.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          opener=web.build_opener(web.ProxyHandler({}),Local)
+          def status(path,key=True,method='GET'):
+              req=web.Request('http://127.0.0.1:'+path,headers={'apikey':env['ANON_KEY']} if key else {},method=method)
+              try:
+                  with opener.open(req,timeout=10) as r: return r.status
+              except urllib.error.HTTPError as e: return e.code
+          assert status('8000/rest/v1/',False)==401
+          print('deny',flush=True)
+          assert status('8000/auth/v1/health')==200
+          print('auth',flush=True)
+          assert status('3000/project/default',False)==200
+          print('studio',flush=True)
+          assert status('8000/rest/v1/ledgers?limit=0',True,'HEAD') in (200,206)
+          print('read',flush=True)
+          def sql(q):
+              return run('docker','compose','exec','-T','db','sh','-ec','export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -XqAt -v ON_ERROR_STOP=1 -U supabase_admin -d postgres',stdin=q)
+          assert sql("""BEGIN READ ONLY;
+          SELECT current_setting('server_version_num')::int/10000=17 AND to_regtype('public.vector') IS NOT NULL AND count(*)=106 AND bool_and(rowsecurity) FROM pg_tables WHERE schemaname='public';
+          ROLLBACK;""")=='t'
+          print('schema',flush=True)
+          amount=DEMO_AMOUNT
+          assert amount in (100,500,1000)
+          out=sql(f"""BEGIN;
+          CREATE TEMP TABLE demo_payment(amount integer) ON COMMIT DROP;
+          INSERT INTO pg_temp.demo_payment VALUES ({amount});
+          SELECT amount={amount} FROM pg_temp.demo_payment;
+          UPDATE pg_temp.demo_payment SET amount=amount+10;
+          SELECT amount={amount+10} FROM pg_temp.demo_payment;
+          DELETE FROM pg_temp.demo_payment;
+          SELECT count(*)=0 FROM pg_temp.demo_payment;
+          ROLLBACK;
+          SELECT to_regclass('pg_temp.demo_payment') IS NULL;""")
+          assert out.splitlines()==['t']*4
+          print('demo',flush=True)
+          '''
+          assert inst.shape=='VM.Standard.A1.Flex'
+          r=subprocess.run(['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15',f'ubuntu@{ip}','python3 -'],input=script,text=True,capture_output=True,timeout=180)
+          steps={'stack':'सभी 6 सेवाएँ चल रही हैं','private':'निजी पोर्ट, बंद साइनअप और सुरक्षित सेटिंग्स','deny':'बिना API key के अनुरोध को 401 मिला','auth':'Auth सेवा ने 200 दिया','studio':'Studio पेज खुला','read':'Ledger API ने बिना रिकॉर्ड डाउनलोड किए जवाब दिया','schema':'PostgreSQL 17, vector और सभी 106 टेबल पर RLS','demo':'डेमो एंट्री जोड़ना, पढ़ना, बदलना, हटाना और सफ़ाई'}
+          passed=r.stdout.splitlines()
+          ok=r.returncode==0 and passed==list(steps)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## '+('✅ सभी जाँच सफल' if ok else '⚠️ जाँच अधूरी')+' · TallySync',file=f)
+              print('Oracle की टेस्ट कॉपी • लाइव ऐप से कोई कनेक्शन नहीं\n',file=f)
+              print('| जाँच | नतीजा |\n|---|---|',file=f)
+              for i,(tag,label) in enumerate(steps.items()):
+                  state='✅ पास' if tag in passed else ('❌ जाँचें' if i==len(passed) else '— बाकी')
+                  print(f'| {label} | {state} |',file=f)
+              if ok:
+                  n=int(os.environ['AMOUNT'])
+                  print(f'\n**डेमो** · ₹{n} → ₹{n+10} → हटाया गया। कोई भुगतान नहीं हुआ।',file=f)
+              print('\nयह सर्वर टेस्ट है। इसमें ग्राहक के खाते से लॉगिन या लाइव डेटा से दोबारा मिलान शामिल नहीं है।',file=f)
+          print('Passed',len(passed),'of',len(steps))
+          sys.exit(0 if ok else 1)
+          PY
