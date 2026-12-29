@@ -1,10 +1,6 @@
-name: Oracle Cloudflare Check
+name: TallyOnMob isolated web
 on:
   workflow_dispatch:
-    inputs:
-      envelope:
-        type: string
-        required: true
 permissions: {}
 concurrency:
   group: oracle-cloudflare-check
@@ -15,11 +11,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build dashboard
+        run: |
+          curl -fsSL --retry 3 https://codeload.github.com/jlsfinance/TALLYONMOB/tar.gz/0f3e2ad634aa45db5532ebc365b7b7cd8366f94a | tar -xz --strip-components=1 --wildcards '*/tally-web-dashboard/*'
+          cd tally-web-dashboard
+          python3 - <<'PATCH'
+          from pathlib import Path
+          import re
+          def change(file,fn):
+           p=Path(file);p.write_text(fn(p.read_text()))
+          change('src/pages/LoginPage.tsx',lambda s: s[:s.index('<WhatsAppLogin />')].replace('SYNCORA ACCOUNT','ORACLE • PRIVATE TEST')+'<p style={{fontSize:14,marginBottom:16}}>अपनी कॉपी में जाने के लिए TallyOnMob का ईमेल और पासवर्ड डालें।</p>\n'+s[s.index('<form onSubmit'):s.index('</form>')+7]+s[s.index('</section>',s.index('</form>')):])
+          change('src/main.tsx',lambda s:s.replace("if ('serviceWorker' in navigator","if (false && 'serviceWorker' in navigator"))
+          change('index.html',lambda s:s.replace('<body>', '<body>') .replace('</body>','''<span style="position:fixed;pointer-events:none;top:0;right:8%;background:#9a3412;color:white;padding:1px 7px;border-radius:0 0 6px 6px;font:700 10px/14px system-ui;z-index:2147483647">ORACLE TEST</span></body>'''))
+          change('vite.config.js',lambda s:s[:s.index('        plugins:')]+'''        plugins:[react()],\n'''+s[s.index('        server,'):])
+          Path('.env.production').write_text("VITE_SUPABASE_URL=https://test.tallyonmob.com\nVITE_SUPABASE_ANON_KEY=oracle-private-client\nVITE_APP_SITE_URL=https://test.tallyonmob.com\n")
+          PATCH
+          npm ci --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          npm run build
+          grep -q 'ORACLE TEST' dist/index.html
+          tar czf /tmp/web.tgz dist
       - name: Install OCI SDK
         run: python3 -m venv /tmp/test-env && /tmp/test-env/bin/pip install -q oci
-      - name: Check configuration
+      - name: Install isolated web
         env:
-          WRAPPED: ${{ inputs.envelope }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -63,9 +80,14 @@ jobs:
           inst = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
           vnic_id = compute.list_vnic_attachments(comp, instance_id=inst.id).data[0].vnic_id
           ip = network.get_vnic(vnic_id).data.public_ip
-          script='IMAGE='+repr('sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4')+'\nSEALED='+repr(os.environ['WRAPPED'])+'\n'+"import pathlib,subprocess as sp,base64,os\nd=pathlib.Path.home()/'.tally-tunnel'\nos.chdir(d)\nos.umask(0o077)\ndef run(*args,data=None):\n return sp.run(args,check=True,input=data,capture_output=True).stdout\nprint('STAGE verify',flush=True)\nimage=run('docker','image','inspect','--format','{{.Id}}','cloudflare/cloudflared:latest').decode().strip()\nassert image==IMAGE\ntoken=run('openssl','pkeyutl','-decrypt','-inkey','transport','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256',data=base64.b64decode(SEALED))\nassert 80<len(token)<440\np=d/'connector'\np.write_bytes(token)\nos.chmod(p,0o600)\nprint('STAGE launch',flush=True)\nrun('docker','run','-d','--name','tallysync-cloudflared','--restart','unless-stopped','--network','host','--user',str(os.getuid())+':'+str(os.getgid()),'--cap-drop','ALL','--security-opt','no-new-privileges','--read-only','--log-driver','none','-v',str(p)+':/connector:ro',image,'tunnel','--no-autoupdate','--metrics','127.0.0.1:49312','run','--token-file','/connector')\n(d/'transport').unlink()\nprint('STAGE launched',flush=True)\n"
-          r=subprocess.run(['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15',f'ubuntu@{ip}','python3 -'],input=script,text=True,capture_output=True,timeout=180)
+          script='conf=\'worker_processes 1;\\nerror_log /dev/null crit;\\npid /tmp/nginx.pid;\\nevents { worker_connections 512; }\\nhttp {\\n include /etc/nginx/mime.types;\\n access_log off;\\n server_tokens off;\\n gzip on;\\n gzip_types application/javascript text/css application/json;\\n map $http_authorization $auth {\\n    default $http_authorization;\\n    "Bearer oracle-private-client" "Bearer __ANON__";\\n }\\n server {\\n  listen 127.0.0.1:18443;\\n  root /web;\\n  add_header Cache-Control "private, no-store" always;\\n  add_header X-Robots-Tag "noindex, nofollow" always;\\n  add_header Referrer-Policy "no-referrer" always;\\n  add_header Content-Security-Policy "default-src \\\'self\\\'; connect-src \\\'self\\\'; script-src \\\'self\\\' \\\'unsafe-inline\\\' blob:; style-src \\\'self\\\' \\\'unsafe-inline\\\' https://fonts.googleapis.com; font-src \\\'self\\\' data: https://fonts.gstatic.com; img-src \\\'self\\\' data: blob:; frame-ancestors \\\'none\\\'; worker-src \\\'self\\\' blob:; form-action \\\'self\\\'; base-uri \\\'self\\\'" always;\\n  location = / { return 302 /dashboard; }\\n  location ~ ^/(auth|rest)/v1/ {\\n   if ($http_apikey != oracle-private-client) { return 401; }\\n   proxy_set_header apikey "__ANON__";\\n   proxy_set_header Authorization $auth;\\n   proxy_set_header Cookie "";\\n   proxy_set_header Cf-Access-Jwt-Assertion "";\\n   proxy_set_header Cf-Access-Authenticated-User-Email "";\\n   proxy_set_header X-Forwarded-Proto https;\\n   proxy_pass http://127.0.0.1:8000;\\n  }\\n  location ~ ^/(functions/v1/|storage/v1/|api/|realtime/|sw\\\\.js|reminder-push-worker\\\\.js) { return 404; }\\n  location / { try_files $uri /index.html; }\\n }\\n}\\n\'\nimport pathlib,os,subprocess as sp,re,sys\nfrom pathlib import Path\ndef run(*a):\n return sp.run(a,check=True,capture_output=True,text=True).stdout.strip()\nos.umask(0o077)\nroot=Path.home()/\'tally-test-web\'\nroot.mkdir(exist_ok=True)\nos.chdir(root)\nassert \'ORACLE TEST\' in Path(\'dist/index.html\').read_text()\nprint(\'STAGE static\',flush=True)\nanon=next(x.split(\'=\',1)[1] for x in (Path.home()/\'supabase-copy/.env\').read_text().splitlines() if x.startswith(\'ANON_KEY=\'))\nassert re.fullmatch(r\'[A-Za-z0-9_.-]+\',anon)\nPath(\'nginx.conf\').write_text(conf.replace(\'__ANON__\',anon))\nrun(\'docker\',\'pull\',\'nginx:stable-alpine\')\nprint(\'STAGE image\',flush=True)\nflags=[\'--network\',\'host\',\'--log-driver\',\'none\',\'-v\',str(root/\'dist\')+\':/web:ro\',\'-v\',str(root/\'nginx.conf\')+\':/etc/nginx/nginx.conf:ro\',\'--entrypoint\',\'nginx\']\nrun(\'docker\',\'run\',\'--rm\',*flags,\'nginx:stable-alpine\',\'-t\')\nprint(\'STAGE config\',flush=True)\nif \'tally-test-web\' in run(\'docker\',\'ps\',\'-a\',\'--format\',\'{{.Names}}\').splitlines():\n run(\'docker\',\'restart\',\'tally-test-web\')\nelse:\n run(\'docker\',\'run\',\'-d\',\'--name\',\'tally-test-web\',\'--restart\',\'unless-stopped\',*flags,\'nginx:stable-alpine\',\'-g\',\'daemon off;\')\nimport time\ntime.sleep(3)\nfor path in [\'/login\',\'/auth/v1/health\',\'/rest/v1/ledgers?limit=0\']:\n print(\'STAGE\',run(\'curl\',\'-s\',\'-H\',\'apikey: oracle-private-client\',\'-o\',\'/dev/null\',\'-w\',\'%{http_code}\',\'http://127.0.0.1:18443\'+path),flush=True)\n'
+          assert inst.shape=='VM.Standard.A1.Flex'
+          ssh=['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15',f'ubuntu@{ip}']
+          with open('/tmp/web.tgz','rb') as f:
+           r=subprocess.run(ssh+['set -e; umask 077; mkdir -p ~/tally-test-web; cd ~/tally-test-web; tar xzf -; chmod -R a+rX dist'],stdin=f,capture_output=True,timeout=180)
+           assert r.returncode==0
+          r=subprocess.run(ssh+['python3 -'],input=script,text=True,capture_output=True,timeout=180)
           for line in r.stdout.splitlines():
-           if re.fullmatch(r'WRAP [a-zA-Z0-9+/=]+|READY sha256:[a-f0-9]+|STAGE [a-z0-9-]+',line): print(line)
-          sys.exit(r.returncode)
+           if re.fullmatch('STAGE [a-z0-9-]+',line): print(line)
+          assert r.returncode==0 and r.stdout.count('STAGE 200')==3
           PY
