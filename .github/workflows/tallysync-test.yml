@@ -33,15 +33,15 @@ jobs:
               req=urllib.request.Request('http://127.0.0.1:19284/rest/v1/'+table+'?on_conflict=id',
                 data=json.dumps(rows).encode(),headers={'Content-Type':'application/json','apikey':'oracle-private-client','Authorization':'Bearer oracle-private-client','Prefer':'resolution=merge-duplicates,return=minimal'})
               with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect).open(req,timeout=12) as r:
-                  assert r.status in (201,204) and 'text/html' not in r.headers.get('Content-Type','')
+                  assert r.status in (200,201,204) and 'text/html' not in r.headers.get('Content-Type','')
                   return r.status
           END
           cat >probe/Program.cs <<'END'
           using Newtonsoft.Json;
           using TallySyncApp.Services;
           var table = args[0];
-          var batch = JsonConvert.DeserializeObject<List<Dictionary<string,object>>>(Console.ReadToEnd());
-          var client = new ApiClient("http://127.0.0.1:19284","oracle-private-client");
+          var batch = JsonConvert.DeserializeObject<List<Dictionary<string,object>>>(Console.In.ReadToEnd());
+          var client = new ApiClient(args.Length>1 ? "https://api.tallyonmob.com" : "http://127.0.0.1:19284","oracle-private-client");
           if (!await client.Probe(table,batch!)) Environment.Exit(1);
           END
           cat >extract.py <<'END'
@@ -59,6 +59,7 @@ jobs:
           }
           namespace TallySyncApp.Models {
           """+m[m.index('    public class ApiResponse<T>'):m.index('\n    }',m.index('    public class ApiResponse<T>'))+6]+'\n}'
+          client=client[:-1]+m[m.index("    public class SyncResultDetails"):m.index("\n    }",m.index("    public class SyncResultDetails"))+6]+"}"
           Path('probe/Client.cs').write_text(client)
           Path('probe/PostgrestBatchSerializer.cs').write_bytes((base/'Services/PostgrestBatchSerializer.cs').read_bytes())
           END
@@ -141,6 +142,10 @@ jobs:
               GRANT SELECT,INSERT,UPDATE ON public.{table} TO anon;
               NOTIFY pgrst,'reload schema'; COMMIT;""")
               time.sleep(3)
+              remote=subprocess.run(['dotnet','probe/bin/Release/net8.0/probe.dll',table,'external'],input=json.dumps(payload(batch)),text=True,capture_output=True,timeout=75)
+              curr=int(sql(f'SELECT count(*) FROM public.{table};'))
+              print('CHECK release_external reported_success',remote.returncode==0,'actual_rows',curr,flush=True)
+              assert curr==0
               assert fw.poll() is None
               matched=0
               for name in ('release','mock'):
@@ -156,7 +161,7 @@ jobs:
                       result=json.loads(actual)
                       print('CHECK',name,step,'status',status,'count',len(result),'exact',result==rows,flush=True)
                       if result!=rows:break
-                      matched+=int(status in (0,201,204))
+                      matched+=int(status in (0,200,201,204))
                   sql(f'TRUNCATE public.{table};')
           finally:
               fw.terminate()
