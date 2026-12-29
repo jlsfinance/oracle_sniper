@@ -1,6 +1,10 @@
 name: Oracle Cloudflare Check
 on:
   workflow_dispatch:
+    inputs:
+      envelope:
+        type: string
+        required: true
 permissions: {}
 concurrency:
   group: oracle-cloudflare-check
@@ -15,6 +19,7 @@ jobs:
         run: python3 -m venv /tmp/test-env && /tmp/test-env/bin/pip install -q oci
       - name: Check configuration
         env:
+          WRAPPED: ${{ inputs.envelope }}
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -58,7 +63,7 @@ jobs:
           inst = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
           vnic_id = compute.list_vnic_attachments(comp, instance_id=inst.id).data[0].vnic_id
           ip = network.get_vnic(vnic_id).data.public_ip
-          script="import subprocess as sp,os,pathlib,base64\nos.umask(0o077)\nd=pathlib.Path.home()/'.tally-tunnel'\nd.mkdir(exist_ok=True,mode=0o700)\nos.chdir(d)\ndef run(*args):return sp.run(args,check=True,capture_output=True).stdout\nif not pathlib.Path('transport').exists():\n run('openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:4096','-out','transport')\nprint('WRAP',base64.b64encode(run('openssl','pkey','-in','transport','-pubout','-outform','DER')).decode(),flush=True)\nrun('docker','pull','cloudflare/cloudflared:latest')\nprint('READY',run('docker','image','inspect','--format','{{.Id}}','cloudflare/cloudflared:latest').decode().strip())\n"
+          script='IMAGE='+repr('sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4')+'\nSEALED='+repr(os.environ['WRAPPED'])+'\n'+"import pathlib,subprocess as sp,base64,os\nd=pathlib.Path.home()/'.tally-tunnel'\nos.chdir(d)\nos.umask(0o077)\ndef run(*args,data=None):\n return sp.run(args,check=True,input=data,capture_output=True).stdout\nprint('STAGE verify',flush=True)\nimage=run('docker','image','inspect','--format','{{.Id}}','cloudflare/cloudflared:latest').decode().strip()\nassert image==IMAGE\ntoken=run('openssl','pkeyutl','-decrypt','-inkey','transport','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256',data=base64.b64decode(SEALED))\nassert 80<len(token)<440\np=d/'connector'\np.write_bytes(token)\nos.chmod(p,0o600)\nprint('STAGE launch',flush=True)\nrun('docker','run','-d','--name','tallysync-cloudflared','--restart','unless-stopped','--network','host','--user',str(os.getuid())+':'+str(os.getgid()),'--cap-drop','ALL','--security-opt','no-new-privileges','--read-only','--log-driver','none','-v',str(p)+':/connector:ro',image,'tunnel','--no-autoupdate','--metrics','127.0.0.1:49312','run','--token-file','/connector')\n(d/'transport').unlink()\nprint('STAGE launched',flush=True)\n"
           r=subprocess.run(['ssh','-i','/tmp/runner_key','-o','StrictHostKeyChecking=accept-new','-o','BatchMode=yes','-o','ConnectTimeout=15',f'ubuntu@{ip}','python3 -'],input=script,text=True,capture_output=True,timeout=180)
           for line in r.stdout.splitlines():
            if re.fullmatch(r'WRAP [a-zA-Z0-9+/=]+|READY sha256:[a-f0-9]+|STAGE [a-z0-9-]+',line): print(line)
