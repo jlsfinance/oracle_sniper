@@ -54,6 +54,10 @@ jobs:
               print(s)
               lines.append(s)
 
+          def items_of(data):
+              # Kuch OCI list jawab seedhi list hain, kuch collection object jisme .items hai
+              return getattr(data, "items", data) or []
+
           out(f"# OCI OpenSearch Utilize Check — {now.strftime('%Y-%m-%d %H:%M UTC')} region={cfg['region']}")
           out()
 
@@ -63,9 +67,9 @@ jobs:
               identity = oci.identity.IdentityClient(cfg)
               comps = [(tenancy, "root")]
               try:
-                  for c in identity.list_compartments(
+                  for c in items_of(identity.list_compartments(
                           tenancy, compartment_id_in_subtree=True,
-                          lifecycle_state="ACTIVE").data:
+                          lifecycle_state="ACTIVE").data):
                       comps.append((c.id, c.name))
               except Exception as e:
                   out(f"- compartments list nahi hui: {type(e).__name__} status={getattr(e, 'status', '')}")
@@ -73,7 +77,7 @@ jobs:
               total_clusters = 0
               for comp_id, comp_name in comps:
                   try:
-                      clusters = os_client.list_opensearch_clusters(compartment_id=comp_id).data
+                      clusters = items_of(os_client.list_opensearch_clusters(compartment_id=comp_id).data)
                   except Exception as e:
                       out(f"- compartment={comp_name} clusters padhne me galti: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')} wajah={str(e)[:250]}")
                       continue
