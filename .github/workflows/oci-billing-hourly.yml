@@ -1,0 +1,162 @@
+name: OCI Billing Hourly Check
+
+# Lavneet ka nirdesh 30 Dec 2026: har ghante automatic jaanch —
+# bill ban raha hai ya nahi, resources Always Free limit ke andar hain ya nahi.
+# Sirf read-only. Koi resource banana/badlaav/delete nahi, paisa wala kadam nahi.
+# Public repo safety: secrets only, OCIDs/IPs/emails kabhi print nahi.
+
+on:
+  schedule:
+    - cron: "7 * * * *"   # har ghante (UTC), 7 minute par
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  billing-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Hourly billing and limit check (read-only)
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os, datetime
+          import oci
+
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\u005c\u005cn", "\u005cn")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "key_file": "/tmp/oci_key.pem",
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+              "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip(),
+          }
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          comp = (os.environ.get("OCI_COMPARTMENT_OCID") or "").strip() or cfg["tenancy"]
+          tenancy = cfg["tenancy"]
+          now = datetime.datetime.now(datetime.timezone.utc)
+          lines = []
+          def out(s=""):
+              print(s)
+              lines.append(s)
+
+          out(f"# OCI Billing Hourly Check — {now.strftime('%Y-%m-%d %H:%M UTC')}")
+          out()
+
+          # ---- COST is mahina ----
+          out("## Bill / kharch (is mahina)")
+          total_cost = None
+          currency = ""
+          try:
+              usage = oci.usage_api.UsageapiClient(cfg)
+              start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+              end = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+              req = oci.usage_api.models.RequestSummarizedUsagesDetails(
+                  tenant_id=tenancy,
+                  time_usage_started=start,
+                  time_usage_ended=end,
+                  granularity="MONTHLY",
+                  query_type="COST",
+                  group_by=["service"],
+              )
+              items = usage.request_summarized_usages(req).data.items
+              total_cost = 0.0
+              for it in items:
+                  amt = it.computed_amount or 0.0
+                  total_cost += amt
+                  currency = it.currency or currency
+                  out(f"- service={it.service} amount={amt} currency={it.currency}")
+              out(f"- TOTAL_COST={total_cost} {currency}")
+              if total_cost == 0:
+                  out("- VERDICT: bill nahi ban raha, kharch 0 hai.")
+              else:
+                  out(f"- VERDICT: bill ban raha hai, is mahina kul {total_cost} {currency}. Upar service-wise detail hai.")
+          except Exception as e:
+              out(f"- cost check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')}")
+              out("- VERDICT: cost API se jawab nahi aaya, bill ki haalat is run me pakki nahi.")
+          out()
+
+          # ---- RESOURCES vs Always Free limit ----
+          out("## Resources (Always Free limit: 2 OCPU / 12 GB RAM, boot+block kul 200 GB)")
+          compute = oci.core.ComputeClient(cfg)
+          block = oci.core.BlockstorageClient(cfg)
+          total_ocpu = 0.0
+          total_mem = 0.0
+          boot_gb = 0
+          for inst in compute.list_instances(comp).data:
+              if inst.lifecycle_state in ("TERMINATED", "TERMINATING"):
+                  continue
+              sc = inst.shape_config
+              ocpu = sc.ocpus if sc else None
+              mem = sc.memory_in_gbs if sc else None
+              if ocpu: total_ocpu += ocpu
+              if mem: total_mem += mem
+              out(f"- instance name={inst.display_name} shape={inst.shape} state={inst.lifecycle_state} ocpu={ocpu} mem_gb={mem}")
+              for att in compute.list_boot_volume_attachments(
+                      inst.availability_domain, comp, instance_id=inst.id).data:
+                  bv = block.get_boot_volume(att.boot_volume_id).data
+                  boot_gb += bv.size_in_gbs or 0
+                  out(f"  - boot_volume_gb={bv.size_in_gbs} state={bv.lifecycle_state}")
+          extra_gb = 0
+          for vol in block.list_volumes(compartment_id=comp).data:
+              if vol.lifecycle_state in ("TERMINATED", "TERMINATING"):
+                  continue
+              extra_gb += vol.size_in_gbs or 0
+              out(f"- block_volume name={vol.display_name} gb={vol.size_in_gbs} state={vol.lifecycle_state}")
+          total_storage = boot_gb + extra_gb
+          out(f"- TOTAL ocpu={total_ocpu}/2 mem_gb={total_mem}/12 storage_gb={total_storage}/200 (boot={boot_gb} extra={extra_gb})")
+          if total_ocpu <= 2 and total_mem <= 12 and total_storage <= 200:
+              out("- VERDICT: resources Always Free limit ke andar hain.")
+          else:
+              out("- VERDICT: KHATRA — resources Always Free limit se upar hain, bill ban sakta hai.")
+          out()
+
+          # ---- BUDGET ----
+          out("## Budget alert")
+          try:
+              budget = oci.budget.BudgetClient(cfg)
+              budgets = budget.list_budgets(tenancy).data
+              if not budgets:
+                  out("- koi budget/alert nahi laga hai")
+              for b in budgets:
+                  out(f"- budget name={b.display_name} amount={b.amount} reset={b.reset_period}")
+          except Exception as e:
+              out(f"- budget check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')}")
+          out()
+
+          # ---- QUOTA ----
+          out("## Quota guardrail (limit se upar resource banne ki rok)")
+          try:
+              quotas = oci.limits.QuotasClient(cfg).list_quotas(tenancy).data
+              if not quotas:
+                  out("- koi quota policy nahi lagi hai")
+              for q in quotas:
+                  out(f"- quota name={q.name}")
+                  for s in (q.statements or []):
+                      out(f"  - {s}")
+          except Exception as e:
+              out(f"- quota check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')}")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as f:
+                  f.write("\u005cn".join(lines) + "\u005cn")
+          PY
