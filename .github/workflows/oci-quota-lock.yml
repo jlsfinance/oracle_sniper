@@ -1,0 +1,299 @@
+name: OCI Quota Lock (Always Free taala)
+
+# Lavneet ka nirdesh 30 Dec 2026: jis jis se bill ban sakta hai wo sab lock kar do.
+# Manual-only workflow: haath se chalane par hi chalega, koi schedule nahi.
+# Kaam: maujuda always-free-guardrail quota policy ko majboot statements se
+# update karna (nayi policy nahi, purani delete nahi), phir FULL resource lock.
+# Koi resource create/delete/resize nahi, paid test bilkul nahi.
+# Public repo safety: secrets only, OCIDs/IPs/emails kabhi print nahi.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quota-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: Apply Always Free quota lock (update existing policy + FULL lock)
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os, sys, time, datetime
+
+          # (statement, family, quota_name ya None zero ke liye, required?)
+          # Required = ye skip hue to update bilkul nahi hoga (aadha taala khatarnak hai).
+          DESIRED = [
+              ("zero compute-core quotas in tenancy", "compute-core", None, True),
+              ("zero compute-memory quotas in tenancy", "compute-memory", None, True),
+              ("set compute-core quota standard-a1-core-count to 2 in tenancy where request.region = 'ap-mumbai-1'", "compute-core", "standard-a1-core-count", True),
+              ("set compute-core quota standard-a1-core-regional-count to 2 in tenancy where request.region = 'ap-mumbai-1'", "compute-core", "standard-a1-core-regional-count", True),
+              ("set compute-memory quota standard-a1-memory-count to 12 in tenancy where request.region = 'ap-mumbai-1'", "compute-memory", "standard-a1-memory-count", True),
+              ("set compute-memory quota standard-a1-memory-regional-count to 12 in tenancy where request.region = 'ap-mumbai-1'", "compute-memory", "standard-a1-memory-regional-count", True),
+              ("set block-storage quota total-storage-gb to 200 in tenancy", "block-storage", "total-storage-gb", True),
+              ("set block-storage quota backup-count to 5 in tenancy", "block-storage", "backup-count", False),
+              ("set vcn quota vcn-count to 1 in tenancy", "vcn", "vcn-count", False),
+              ("set vcn quota reserved-public-ip-count to 1 in tenancy", "vcn", "reserved-public-ip-count", False),
+              ("zero database quotas in tenancy", "database", None, False),
+              ("zero load-balancer quotas in tenancy", "load-balancer", None, False),
+              ("zero object-storage quotas in tenancy", "object-storage", None, False),
+              ("zero filesystem quotas in tenancy", "filesystem", None, False),
+              ("zero nosql quotas in tenancy", "nosql", None, False),
+              ("zero postgresql quotas in tenancy", "postgresql", None, False),
+              ("zero container-engine quotas in tenancy", "container-engine", None, False),
+              ("zero api-gateway quotas in tenancy", "api-gateway", None, False),
+              ("zero streaming quotas in tenancy", "streaming", None, False),
+              ("zero kms quotas in tenancy", "kms", None, False),
+              ("zero waas quotas in tenancy", "waas", None, False),
+              ("zero dns quotas in tenancy", "dns", None, False),
+              ("zero email-delivery quotas in tenancy", "email-delivery", None, False),
+              ("zero notifications quotas in tenancy", "notifications", None, False),
+              ("zero events quotas in tenancy", "events", None, False),
+              ("zero resource-manager quotas in tenancy", "resource-manager", None, False),
+              ("zero data-integration quotas in tenancy", "data-integration", None, False),
+              ("zero analytics quotas in tenancy", "analytics", None, False),
+              ("zero goldengate quotas in tenancy", "goldengate", None, False),
+              ("zero queue quotas in tenancy", "queue", None, False),
+              ("zero opensearch quotas in tenancy", "opensearch", None, False),
+          ]
+
+          # Quota family ka naam Limits API ke service_name se alag ho sakta hai,
+          # isliye har family ke sambhav service naam bhi jaanchte hain.
+          FAMILY_ALIASES = {
+              "compute-core": ["compute-core", "compute"],
+              "compute-memory": ["compute-memory", "compute"],
+              "block-storage": ["block-storage"],
+              "vcn": ["vcn", "virtual-network"],
+              "database": ["database"],
+              "load-balancer": ["load-balancer"],
+              "object-storage": ["object-storage"],
+              "filesystem": ["filesystem", "file-storage", "file-system"],
+              "nosql": ["nosql", "nosql-database"],
+              "postgresql": ["postgresql", "postgres"],
+              "container-engine": ["container-engine", "oke", "kubernetes"],
+              "api-gateway": ["api-gateway", "apigateway"],
+              "streaming": ["streaming"],
+              "kms": ["kms", "key-management", "vault"],
+              "waas": ["waas", "web-application-acceleration"],
+              "dns": ["dns"],
+              "email-delivery": ["email-delivery"],
+              "notifications": ["notifications", "ons"],
+              "events": ["events"],
+              "resource-manager": ["resource-manager", "orm"],
+              "data-integration": ["data-integration", "dis"],
+              "analytics": ["analytics", "analytics-cloud", "oac"],
+              "goldengate": ["goldengate", "golden-gate"],
+              "queue": ["queue"],
+              "opensearch": ["opensearch"],
+          }
+
+          def family_known(family, service_names):
+              return any(a in service_names for a in FAMILY_ALIASES.get(family, [family]))
+
+          def build_final(service_names, definition_names):
+              """Limits API se mile naamo ke aadhaar par final statements chuno.
+              Jo family/naam tenancy me na mile use skip karo, taaki ek galat
+              naam se poora update fail na ho."""
+              final, skipped = [], []
+              for statement, family, quota_name, required in DESIRED:
+                  if quota_name is not None:
+                      # set statement: quota naam definition me hona chahiye
+                      if quota_name in definition_names or family_known(family, service_names):
+                          final.append(statement)
+                      else:
+                          skipped.append(statement)
+                  else:
+                      # zero statement: family ka hona verify karo
+                      if family_known(family, service_names):
+                          final.append(statement)
+                      else:
+                          skipped.append(statement)
+              return final, skipped
+
+          def missing_required(final):
+              return [s for s, _f, _q, req in DESIRED if req and s not in final]
+
+          def main():
+              import oci
+              lines = []
+              def out(s=""):
+                  print(s, flush=True)
+                  lines.append(s)
+              exit_code = 0
+              try:
+                  key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+                  with open("/tmp/oci_key.pem", "w") as f:
+                      f.write(key)
+                  os.chmod("/tmp/oci_key.pem", 0o600)
+                  cfg = {
+                      "user": os.environ["OCI_USER_OCID"].strip(),
+                      "key_file": "/tmp/oci_key.pem",
+                      "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+                      "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+                      "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip(),
+                  }
+                  if os.environ.get("OCI_KEY_PASSPHRASE"):
+                      cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+                  oci.config.validate_config(cfg)
+                  tenancy = cfg["tenancy"]
+                  comp = (os.environ.get("OCI_COMPARTMENT_OCID") or "").strip() or tenancy
+                  now = datetime.datetime.now(datetime.timezone.utc)
+                  out(f"# OCI Quota Lock — {now.strftime('%Y-%m-%d %H:%M UTC')}")
+                  out()
+
+                  quotas_client = oci.limits.QuotasClient(cfg)
+                  limits_client = oci.limits.LimitsClient(cfg)
+
+                  # ---- 1) Maujuda policy + backup ----
+                  out("## 1) Maujuda policy (backup — update se pehle ke statements)")
+                  all_quotas = oci.pagination.list_call_get_all_results(
+                      quotas_client.list_quotas, tenancy).data
+                  target = None
+                  for q in all_quotas:
+                      if q.name == "always-free-guardrail":
+                          target = q
+                          break
+                  if target is None:
+                      out("- always-free-guardrail policy nahi mili. Nayi policy nahi banayenge, ruk rahe hain.")
+                      out("- VERDICT: taala nahi laga, policy gayab hai — pehle jaanch karo.")
+                      return 1
+                  current = quotas_client.get_quota(target.id).data
+                  out(f"- policy name={current.name} state={current.lifecycle_state}")
+                  out("- backup statements:")
+                  for s in (current.statements or []):
+                      out(f"  - `{s}`")
+                  existing_locks = [getattr(l, "type", "") for l in (current.locks or [])]
+                  out(f"- maujuda locks: {existing_locks if existing_locks else 'koi nahi (Unlocked)'}")
+                  out()
+
+                  # ---- 2) Limits API se naam verify ----
+                  out("## 2) Limits API se family/quota naam jaanch")
+                  services = oci.pagination.list_call_get_all_results(
+                      limits_client.list_services, tenancy).data
+                  service_names = {(s.name or "").lower() for s in services}
+                  definitions = oci.pagination.list_call_get_all_results(
+                      limits_client.list_limit_definitions, tenancy).data
+                  definition_names = {(d.name or "").lower() for d in definitions}
+                  definition_services = {(d.service_name or "").lower() for d in definitions}
+                  service_names |= definition_services
+                  out(f"- Limits API: {len(service_names)} services, {len(definition_names)} limit definitions mile")
+                  final, skipped = build_final(service_names, definition_names)
+                  out(f"- final statements: {len(final)} / {len(DESIRED)}")
+                  for s in skipped:
+                      out(f"- SKIP (tenancy me naam nahi mila): `{s}`")
+                  missing = missing_required(final)
+                  if missing:
+                      out("- ZAROORI statements skip ho rahe hain, aadha taala khatarnak hai:")
+                      for s in missing:
+                          out(f"  - `{s}`")
+                      out("- VERDICT: update nahi kiya, kuch nahi badla. Naam jaanch karke dobara chalao.")
+                      return 1
+                  out()
+
+                  # ---- 3) Wahi ek policy update ----
+                  out("## 3) Policy update (wahi always-free-guardrail, nayi nahi)")
+                  details = oci.limits.models.UpdateQuotaDetails(statements=final)
+                  if getattr(current, "description", None):
+                      details.description = current.description
+                  quotas_client.update_quota(target.id, details)
+                  out("- update_quota bhej diya, ACTIVE hone ka intezaar...")
+                  deadline = time.time() + 180
+                  state = ""
+                  while time.time() < deadline:
+                      state = quotas_client.get_quota(target.id).data.lifecycle_state
+                      if state == "ACTIVE":
+                          break
+                      time.sleep(5)
+                  out(f"- policy state ab: {state}")
+                  if state != "ACTIVE":
+                      out("- VERDICT: policy ACTIVE nahi hui, aage lock nahi lagaya. Console me jaancho.")
+                      return 1
+                  out()
+
+                  # ---- 4) FULL resource lock ----
+                  out("## 4) FULL resource lock (galti se edit/delete na ho)")
+                  refreshed = quotas_client.get_quota(target.id).data
+                  locks_now = [getattr(l, "type", "") for l in (refreshed.locks or [])]
+                  if "FULL" in locks_now:
+                      out("- FULL lock pehle se laga hai, dobara nahi lagaya.")
+                  else:
+                      try:
+                          quotas_client.add_quota_lock(
+                              target.id,
+                              oci.limits.models.AddLockDetails(
+                                  type="FULL",
+                                  message="Lavneet 30 Dec 2026: Always Free taala, bill kabhi nahi. Edit/delete se pehle soch samajh kar lock hatao."))
+                          out("- FULL lock lag gaya.")
+                      except Exception as e:
+                          out(f"- FULL lock nahi laga: {type(e).__name__} status={getattr(e, 'status', '')}")
+                          out("- Dhyaan: statements wala taala lag chuka hai, sirf policy-edit lock bacha hai.")
+                          exit_code = 1
+                  out()
+
+                  # ---- 5) Verify ----
+                  out("## 5) Verify (policy dobara padhi + server chalu hai ya nahi)")
+                  verified = quotas_client.get_quota(target.id).data
+                  v_statements = list(verified.statements or [])
+                  v_locks = [getattr(l, "type", "") for l in (verified.locks or [])]
+                  out(f"- policy state={verified.lifecycle_state} locks={v_locks if v_locks else 'koi nahi'}")
+                  out(f"- statements kul: {len(v_statements)}")
+                  for s in v_statements:
+                      out(f"  - `{s}`")
+                  not_applied = [s for s in final if s not in v_statements]
+                  if not_applied:
+                      out("- ye statements policy me nahi dikhe:")
+                      for s in not_applied:
+                          out(f"  - `{s}`")
+                      exit_code = 1
+                  compute = oci.core.ComputeClient(cfg)
+                  found = None
+                  for compartment in ([comp] if comp == tenancy else [comp, tenancy]):
+                      for inst in compute.list_instances(compartment).data:
+                          if inst.display_name == "free-arm-server" and inst.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+                              found = inst
+                              break
+                      if found:
+                          break
+                  if found:
+                      out(f"- instance free-arm-server state={found.lifecycle_state} shape={found.shape}")
+                      if found.lifecycle_state != "RUNNING":
+                          out("- KHATRA: server RUNNING nahi hai, turant jaancho.")
+                          exit_code = 1
+                  else:
+                      out("- KHATRA: free-arm-server instance nahi mila, turant jaancho.")
+                      exit_code = 1
+                  out()
+                  if exit_code == 0 and not skipped:
+                      out("- VERDICT: poora taala lag gaya — sirf Mumbai me A1 2 core/12GB, storage 200GB, baaki bill wali services zero, policy FULL lock.")
+                  elif exit_code == 0:
+                      out(f"- VERDICT: taala lag gaya, par {len(skipped)} statements skip hue (upar SKIP wali list) — un services ka naam jaanch karke dobara chalana hoga.")
+                  else:
+                      out("- VERDICT: taala aadha laga hai, upar ki khabar padho.")
+                  return exit_code
+              except Exception as e:
+                  out(f"- GALTI: {type(e).__name__} status={getattr(e, 'status', '')}")
+                  out("- VERDICT: kaam poora nahi hua. Upar backup statements se policy ki purani haalat mil jayegi.")
+                  return 1
+              finally:
+                  summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                  if summary and lines:
+                      with open(summary, "a") as f:
+                          f.write("\n".join(lines) + "\n")
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
