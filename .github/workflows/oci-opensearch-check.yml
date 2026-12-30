@@ -75,7 +75,7 @@ jobs:
                   try:
                       clusters = os_client.list_opensearch_clusters(compartment_id=comp_id).data
                   except Exception as e:
-                      out(f"- compartment={comp_name} clusters padhne me galti: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+                      out(f"- compartment={comp_name} clusters padhne me galti: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')} wajah={str(e)[:250]}")
                       continue
                   for cl in clusters:
                       total_clusters += 1
@@ -86,7 +86,7 @@ jobs:
               else:
                   out("- VERDICT: upar wale cluster bane hue hain, inka kharch bill me aayega.")
           except Exception as e:
-              out(f"- cluster check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+              out(f"- cluster check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')} wajah={str(e)[:250]}")
           out()
 
           # ---- 2) Limits / usage me opensearch-search naam ----
@@ -110,7 +110,8 @@ jobs:
                       usage_txt = ""
                       try:
                           av = limits.get_resource_availability(
-                              tenancy, service_name=s.name, limit_name=d.name).data
+                              service_name=s.name, limit_name=d.name,
+                              compartment_id=tenancy).data
                           usage_txt = f" used={av.used} available={av.available}"
                       except Exception as e:
                           usage_txt = f" usage-nahi-mila({type(e).__name__})"
@@ -118,7 +119,7 @@ jobs:
               if not matched:
                   out("- VERDICT: is tenancy me search/opensearch naam ki koi limit line hai hi nahi, isiliye quota statement skip hua tha.")
           except Exception as e:
-              out(f"- limits check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+              out(f"- limits check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')} wajah={str(e)[:250]}")
           out()
 
           # ---- 3) Is mahine ka kharch service-wise ----
@@ -152,7 +153,7 @@ jobs:
               else:
                   out(f"- VERDICT: OpenSearch/search ka kharch is mahina {opensearch_cost} {currency} hai.")
           except Exception as e:
-              out(f"- cost check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+              out(f"- cost check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')} wajah={str(e)[:250]}")
 
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary:
