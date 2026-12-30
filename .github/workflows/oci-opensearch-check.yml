@@ -1,0 +1,161 @@
+name: OCI OpenSearch Utilize Check
+
+# Lavneet ka nirdesh 30 Dec 2026: quota-lock me skip hue OpenSearch ka
+# abhi tak kitna utilize hua hai, ye check karo. Sirf read-only.
+# Koi resource banana/badlaav/delete/unlock nahi, paisa wala kadam nahi.
+# Public repo safety: secrets only, OCIDs/IPs/emails kabhi print nahi.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  opensearch-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q oci
+      - name: OpenSearch utilize check (read-only)
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          python - <<'PY'
+          import os, datetime
+          import oci
+
+          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
+          with open("/tmp/oci_key.pem", "w") as f:
+              f.write(key)
+          os.chmod("/tmp/oci_key.pem", 0o600)
+          cfg = {
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "key_file": "/tmp/oci_key.pem",
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
+              "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip(),
+          }
+          if os.environ.get("OCI_KEY_PASSPHRASE"):
+              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
+          oci.config.validate_config(cfg)
+          tenancy = cfg["tenancy"]
+          now = datetime.datetime.now(datetime.timezone.utc)
+          lines = []
+          def out(s=""):
+              print(s)
+              lines.append(s)
+
+          out(f"# OCI OpenSearch Utilize Check — {now.strftime('%Y-%m-%d %H:%M UTC')} region={cfg['region']}")
+          out()
+
+          # ---- 1) OpenSearch clusters (saare compartments) ----
+          out("## OpenSearch clusters")
+          try:
+              identity = oci.identity.IdentityClient(cfg)
+              comps = [(tenancy, "root")]
+              try:
+                  for c in identity.list_compartments(
+                          tenancy, compartment_id_in_subtree=True,
+                          lifecycle_state="ACTIVE").data:
+                      comps.append((c.id, c.name))
+              except Exception as e:
+                  out(f"- compartments list nahi hui: {type(e).__name__} status={getattr(e, 'status', '')}")
+              os_client = oci.opensearch.OpensearchClusterClient(cfg)
+              total_clusters = 0
+              for comp_id, comp_name in comps:
+                  try:
+                      clusters = os_client.list_opensearch_clusters(compartment_id=comp_id).data
+                  except Exception as e:
+                      out(f"- compartment={comp_name} clusters padhne me galti: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+                      continue
+                  for cl in clusters:
+                      total_clusters += 1
+                      out(f"- cluster name={cl.display_name} state={cl.lifecycle_state} compartment={comp_name}")
+              out(f"- TOTAL_CLUSTERS={total_clusters}")
+              if total_clusters == 0:
+                  out("- VERDICT: koi OpenSearch cluster bana hi nahi hai, utilize 0 hai.")
+              else:
+                  out("- VERDICT: upar wale cluster bane hue hain, inka kharch bill me aayega.")
+          except Exception as e:
+              out(f"- cluster check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+          out()
+
+          # ---- 2) Limits / usage me opensearch-search naam ----
+          out("## Limits aur usage (opensearch/search naam wali lines)")
+          try:
+              limits = oci.limits.LimitsClient(cfg)
+              services = limits.list_services(tenancy).data
+              matched = [s for s in services
+                         if "search" in (s.name or "").lower()
+                         or "search" in (s.description or "").lower()]
+              out(f"- kul services={len(services)} search-naam-wali={len(matched)}")
+              for s in matched:
+                  out(f"- service name={s.name} description={s.description}")
+                  try:
+                      defs = limits.list_limit_definitions(
+                          tenancy, service_name=s.name).data
+                  except Exception as e:
+                      out(f"  - limit definitions nahi mili: {type(e).__name__} status={getattr(e, 'status', '')}")
+                      continue
+                  for d in defs:
+                      usage_txt = ""
+                      try:
+                          av = limits.get_resource_availability(
+                              tenancy, service_name=s.name, limit_name=d.name).data
+                          usage_txt = f" used={av.used} available={av.available}"
+                      except Exception as e:
+                          usage_txt = f" usage-nahi-mila({type(e).__name__})"
+                      out(f"  - limit name={d.name} description={d.description}{usage_txt}")
+              if not matched:
+                  out("- VERDICT: is tenancy me search/opensearch naam ki koi limit line hai hi nahi, isiliye quota statement skip hua tha.")
+          except Exception as e:
+              out(f"- limits check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+          out()
+
+          # ---- 3) Is mahine ka kharch service-wise ----
+          out("## Bill / kharch (is mahina, service-wise)")
+          try:
+              usage = oci.usage_api.UsageapiClient(cfg)
+              start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+              end = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+              req = oci.usage_api.models.RequestSummarizedUsagesDetails(
+                  tenant_id=tenancy,
+                  time_usage_started=start,
+                  time_usage_ended=end,
+                  granularity="MONTHLY",
+                  query_type="COST",
+                  group_by=["service"],
+              )
+              items = usage.request_summarized_usages(req).data.items
+              total_cost = 0.0
+              currency = ""
+              opensearch_cost = None
+              for it in items:
+                  amt = it.computed_amount or 0.0
+                  total_cost += amt
+                  currency = it.currency or currency
+                  out(f"- service={it.service} amount={amt} currency={it.currency}")
+                  if "search" in (it.service or "").lower():
+                      opensearch_cost = amt
+              out(f"- TOTAL_COST={total_cost} {currency}")
+              if opensearch_cost is None:
+                  out("- VERDICT: bill me OpenSearch/search ki koi line hi nahi hai, iska kharch 0 hai.")
+              else:
+                  out(f"- VERDICT: OpenSearch/search ka kharch is mahina {opensearch_cost} {currency} hai.")
+          except Exception as e:
+              out(f"- cost check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')} code={getattr(e, 'code', '')}")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as f:
+                  f.write("\n".join(lines) + "\n")
+          PY
