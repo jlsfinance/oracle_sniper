@@ -145,12 +145,15 @@ jobs:
           # ---- QUOTA ----
           out("## Quota guardrail (limit se upar resource banne ki rok)")
           try:
-              quotas = oci.limits.QuotasClient(cfg).list_quotas(tenancy).data
+              qc = oci.limits.QuotasClient(cfg)
+              qdata = qc.list_quotas(tenancy).data
+              quotas = getattr(qdata, "items", qdata) or []
               if not quotas:
                   out("- koi quota policy nahi lagi hai")
               for q in quotas:
-                  out(f"- quota name={q.name}")
-                  for s in (q.statements or []):
+                  full = qc.get_quota(q.id).data
+                  out(f"- quota name={full.name} state={full.lifecycle_state} locks={getattr(full, 'locks', None)}")
+                  for s in (full.statements or []):
                       out(f"  - {s}")
           except Exception as e:
               out(f"- quota check nahi hua: {type(e).__name__} status={getattr(e, 'status', '')}")
