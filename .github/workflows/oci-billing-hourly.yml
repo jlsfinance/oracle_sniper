@@ -18,11 +18,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/setup-python@v7
+      # Lavneet 31 Dec 2026: 2 mahine daily, uske baad weekly.
+      # 3 Mar 2027 se scheduled run sirf Somvaar ko chalega, baaki din skip.
+      # Manual run (workflow_dispatch) hamesha chalega.
+      - name: Weekly switch guard (3 Mar 2027 se sirf Somvaar)
+        id: guard
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$(date -u +%F)" \> "2027-03-02" ] && [ "$(date -u +%u)" != "1" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "3 Mar 2027 ke baad weekly mode: aaj Somvaar nahi, check skip."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -q oci
-      - name: Hourly billing and limit check (read-only)
+      - if: steps.guard.outputs.skip != 'true'
+        run: pip install -q oci
+      - if: steps.guard.outputs.skip != 'true'
+        name: Billing and limit check (read-only)
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
