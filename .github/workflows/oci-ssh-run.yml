@@ -1,25 +1,38 @@
 name: OCI SSH Run
-on:
-  workflow_dispatch:
-    inputs:
-      script:
-        type: string
-        required: true
+on: workflow_dispatch
 permissions: {}
 jobs:
-  run:
-    if: github.ref == 'refs/heads/ops/test-web-jan2' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+  web:
+    if: github.ref == 'refs/heads/ops/prod-web-jan2' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 12
     steps:
-      - name: Pinned VM operations
+      - name: Build pinned Oracle production web
+        env:
+          VITE_SUPABASE_URL: https://tallyonmob.com
+          VITE_APP_SITE_URL: https://tallyonmob.com
+          VITE_INTERACTIVE_LOGIN: "true"
+          VITE_SUPABASE_ANON_KEY: SYNCORA_STAGE_PUBLIC_CONFIG_JAN2
+        run: |
+          set -euo pipefail
+          git init -q
+          sha=81954d484ba7021c904bb3b6321f0146cd984f54
+          git fetch --depth=1 https://github.com/jlsfinance/TALLYONMOB.git "$sha"
+          git checkout FETCH_HEAD -- tally-web-dashboard
+          cd tally-web-dashboard
+          npm ci --no-audit --no-fund --legacy-peer-deps
+          node --test tests/oracle-site.test.mjs tests/sign-in-state.test.mjs
+          sed -i 's|https://pfqmqpboomwtxgyfqnsn.supabase.co|https://tallyonmob.com|g' index.html
+          npm run build > build.log
+          tar czf ../assets.tgz -C dist .
+      - name: Install on private loopback only
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SCRIPT: ${{ inputs.script }}
         shell: python
         run: |
-          import os,re,subprocess as sp,tempfile
+          import os, re, subprocess as sp, tempfile, pathlib, shlex
           os.umask(0o077)
+          payload=pathlib.Path('assets.tgz').read_bytes()
           body=re.sub(r'-----[A-Z ]+-----|\s','',os.environ.pop('SSH_PRIVATE_KEY'))
           ip='80.225.201.15'
           with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
@@ -27,8 +40,6 @@ jobs:
               open('key','w').write('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(body[i:i+70] for i in range(0,len(body),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
               open('hosts','w').write(ip+' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHz5+5nnNdKy43Zfx7WCSKyC19fBI9DHSTcSWmH/4B1B\n')
               ssh=['ssh','-i','key','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=hosts','-o','ConnectTimeout=20','ubuntu@'+ip]
-              print('CHECK2',flush=True)
-              run=sp.run(ssh+['bash -seuo pipefail'],input=('umask 077\ntest "$(hostname)" = free-arm-server\n'+os.environ.pop('SCRIPT')+'\n').encode(),stderr=sp.DEVNULL)
-              print('exit',run.returncode)
-              raise SystemExit(run.returncode)
+              publish="set -euo pipefail\ntest \"$(hostname)\" = free-arm-server\ncd ~/syncora-prod-jan2\ntest -z \"$(ls -A web)\"\ntar xzf - -C web --no-same-owner\npython3 - <<'PY'\nfrom pathlib import Path\nenv=dict(line.split('=',1) for line in Path('.env').read_text().splitlines())\nmarker=b'SYNCORA_STAGE_PUBLIC_CONFIG_JAN2'\nhits=0\nfor p in Path('web').rglob('*'):\n assert not p.is_symlink()\n if p.is_dir():\n  p.chmod(0o755)\n  continue\n data=p.read_bytes()\n if marker in data:\n  hits+=1\n  p.write_bytes(data.replace(marker,env['ANON_KEY'].encode()))\n if p.name.startswith('index-') and p.suffix=='.js':assert b'pfqmqpboomwtxgyfqnsn' not in data\n p.chmod(0o644)\nassert hits>0\nprint('production web config ready')\nPY\nchmod 755 web\ntest \"$(ss -ltnH 'sport = :18974' | wc -l)\" = 0\nsudo docker compose -f stack.yml up -d --no-recreate web\nsleep 4\ncurl -fsS -o /dev/null -w 'web status %{http_code}\\n' -H 'Host: tallyonmob.com' http://127.0.0.1:18974/login"
+              sp.run(ssh+[publish],input=payload,check=True)
 
