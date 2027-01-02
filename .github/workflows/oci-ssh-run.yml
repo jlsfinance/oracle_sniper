@@ -22,7 +22,7 @@ jobs:
               open('key','w').write('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(body[i:i+70] for i in range(0,len(body),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
               open('hosts','w').write(ip+' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHz5+5nnNdKy43Zfx7WCSKyC19fBI9DHSTcSWmH/4B1B\n')
               ssh=['ssh','-i','key','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=hosts','-o','ConnectTimeout=20','ubuntu@'+ip]
-              publish='set -eu\ntest "$(hostname)" = free-arm-server\nsudo docker exec -i supabase-db psql -XqAt -U postgres -d postgres -v ON_ERROR_STOP=1 <<\'SQL\'\nBEGIN READ ONLY;\nselect \'CHECK_TYHU\',count(v.id), count(distinct v.id),min(v.date),max(v.date) from public.companies c left join public.vouchers v on v.company_id=c.id and not coalesce(v.is_deleted,false) where c.name=\'Tyhu Oracle Test\' group by c.id;\nROLLBACK;\nSQL'.replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
+              publish='set -eu\ntest "$(hostname)" = free-arm-server\nsudo docker exec -i supabase-db psql -XqAt -U postgres -d postgres -v ON_ERROR_STOP=1 <<\'SQL\'\nBEGIN READ ONLY;\nselect \'CHECK_TYHU\',count(v.id),count(distinct v.id),min(to_jsonb(v)->>\'voucher_date\'),max(to_jsonb(v)->>\'voucher_date\'),count(distinct to_jsonb(v)->>\'master_id\') from public.companies c left join public.vouchers v on v.company_id=c.id and not coalesce(v.is_deleted,false) where c.name=\'Tyhu Oracle Test\' group by c.id;\nROLLBACK;\nSQL'.replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
               sp.run(ssh+[publish],input=payload,check=True)
 
 
