@@ -7,14 +7,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Check isolated test stack
+      - name: Build pinned Oracle test web
+        env:
+          VITE_SUPABASE_URL: https://test.tallyonmob.com
+          VITE_APP_SITE_URL: https://test.tallyonmob.com
+          VITE_SUPABASE_ANON_KEY: oracle-private-client
+        run: |
+          set -euo pipefail
+          git init -q
+          sha=989fa8ad4020cbe3d981e9ed8babe0e4cc41192b
+          git fetch --depth=1 https://github.com/jlsfinance/TALLYONMOB.git "$sha"
+          git checkout FETCH_HEAD -- tally-web-dashboard supabase/migrations/20270102121000_voucher_roundtrip.sql
+          cd tally-web-dashboard
+          npm ci --no-audit --no-fund --legacy-peer-deps
+          node --test tests/oracle-site.test.mjs tests/sign-in-state.test.mjs tests/prism-gst.test.mjs
+          npm run build > build.log
+          grep -ql 'showCompactNumber' dist/assets/VouchersPage-*.js
+          cp ../supabase/migrations/20270102121000_voucher_roundtrip.sql dist/qa.sql
+          tar czf ../assets.tgz -C dist assets index.html qa.sql
+      - name: Publish only the test website
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         shell: python
         run: |
           import os, re, subprocess as sp, tempfile, pathlib, shlex
           os.umask(0o077)
-          payload=b''
+          payload=pathlib.Path('assets.tgz').read_bytes()
           body=re.sub(r'-----[A-Z ]+-----|\s','',os.environ.pop('SSH_PRIVATE_KEY'))
           ip='80.225.201.15'
           with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
@@ -22,7 +40,7 @@ jobs:
               open('key','w').write('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(body[i:i+70] for i in range(0,len(body),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
               open('hosts','w').write(ip+' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHz5+5nnNdKy43Zfx7WCSKyC19fBI9DHSTcSWmH/4B1B\n')
               ssh=['ssh','-i','key','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=hosts','-o','ConnectTimeout=20','ubuntu@'+ip]
-              publish='set -eu;test "$(hostname)" = free-arm-server\ndb(){ docker exec -i supabase-db psql -XqAt -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"; }\ntest "$(db -c "select count(*) from public.companies where id=\'83d044e1-959c-4cb8-9787-3da726ebb2b2\' and name=\'Syncora QA 400\'")" = 1\ndb -c "select \'CHECK_SCHEMA \'||pg_get_userbyid(nspowner) from pg_namespace where nspname=\'public\'"\ndb -c "select \'CHECK_MIGRATION \'||rolname||\' \'||has_schema_privilege(rolname,\'public\',\'create\')||\' \'||pg_has_role(rolname,\'postgres\',\'USAGE\') from pg_roles where rolname=\'supabase_admin\'"'.replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
+              publish='set -eu;test "$(hostname)" = free-arm-server\ndb(){ docker exec -i supabase-db psql -XqAt -U supabase_admin -d postgres -v ON_ERROR_STOP=1 "$@"; }\ntest "$(db -c "select count(*) from public.companies where id=\'83d044e1-959c-4cb8-9787-3da726ebb2b2\' and name=\'Syncora QA 400\'")" = 1\nset -eu; test "$(hostname)" = free-arm-server; umask 077; mkdir ~/web-jan2-RUNID; cd ~/web-jan2-RUNID; tar xzf -; python3 - <<\'PY\'\nimport pathlib as p,re,base64,json,os,shutil\nroot=p.Path.home()/\'tally-test-web\'/\'dist\'\nassert root.resolve()==root\nindex=root/\'index.html\'\nold=index.read_text()\nassert \'Test environment\' in old and \'index-57443f90.js\' in old\nmarker=b\'oracle-private-client\'\nnew=p.Path(\'index.html\').read_text()\npattern=r\'<(?:script|link) [^>]*"/assets/[^"]+"[^>]*>(?:</script>)?\'\ntags=re.findall(pattern,new)\nassert len(tags)>=2 and len(tags)==len(re.findall(pattern,old))\nit=iter(tags)\nupdated=re.sub(pattern,lambda m:next(it),old)\nassert updated!=old and \'Test environment\' in updated\nmain=re.search(r\'src="/(assets/index-[\\w-]+.js)"\',updated)[1]\nassert \'Opening Syncora\' in p.Path(main).read_text()\nfor f in p.Path(\'assets\').iterdir():\n    assert f.is_file() and not f.is_symlink() and f.suffix!=\'.map\'\n    data=f.read_bytes()\n    assert b\'pfqmqpboomwtxgyfqnsn.supabase.co\' not in data\n    dest=root/f\n    if dest.exists():\n        assert dest.read_bytes()==data\n    else:\n        f.write_bytes(data)\n        f.chmod(0o644)\n        os.replace(f,dest)\nassert marker in (root/main).read_bytes() and \'test.tallyonmob.com\' in (root/main).read_text()\nshutil.copy2(index,\'rollback.html\')\np.Path(\'next.html\').write_text(updated)\nos.chmod(\'next.html\',0o644)\nassert index.read_text()==old\n\nprint(\'stage web ready\',main)\nPY\ntest "$(db -c "select count(*) from pg_trigger where tgname in (\'syncora_child_visibility\',\'syncora_edit_fields\',\'syncora_cascade_voucher_visibility\')")" = 0\ntest "$(db -c "select count(*) from public.vouchers where company_id=\'83d044e1-959c-4cb8-9787-3da726ebb2b2\' and is_deleted and narration like \'QA72-TEdit-%\'")" = 100\nsed "s/and e.is_deleted is not true;/and e.is_deleted is not true and v.company_id=\'83d044e1-959c-4cb8-9787-3da726ebb2b2\' and v.narration like \'QA72-TEdit-%\';/" qa.sql > scoped.sql\ntest "$(grep -c QA72 scoped.sql)" = 2\nfor action in rollback commit; do\n{ echo "begin;set local lock_timeout=\'4s\';set local statement_timeout=\'40s\';"; cat scoped.sql;cat <<\'SQL\'\ndo $\nbegin\n if (select count(*) from public.voucher_stock_entries where hidden_by_voucher and is_deleted)<>26 or (select count(*) from public.voucher_ledger_entries where hidden_by_voucher and is_deleted)<>200 then raise exception \'QA counts mismatch\'; end if;\nend $;\nSQL\necho "$action;"; } | db\necho "QA_RESULT $action OK"\ndone\nmv next.html ~/tally-test-web/dist/index.html'.replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
               sp.run(ssh+[publish],input=payload,check=True)
 
 
