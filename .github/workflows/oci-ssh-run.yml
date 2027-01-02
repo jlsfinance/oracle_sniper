@@ -3,15 +3,16 @@ on: workflow_dispatch
 permissions: {}
 jobs:
   web:
-    if: github.ref == 'refs/heads/ops/otp-prism-test' && github.actor == github.repository_owner
+    if: github.ref == 'refs/heads/ops/private-otp-prism' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Build pinned Oracle test web
+      - name: Build pinned Oracle production web
         env:
-          VITE_SUPABASE_URL: https://test.tallyonmob.com
-          VITE_APP_SITE_URL: https://test.tallyonmob.com
-          VITE_SUPABASE_ANON_KEY: oracle-private-client
+          VITE_SUPABASE_URL: https://tallyonmob.com
+          VITE_APP_SITE_URL: https://tallyonmob.com
+          VITE_INTERACTIVE_LOGIN: "true"
+          VITE_SUPABASE_ANON_KEY: SYNCORA_STAGE_PUBLIC_CONFIG_JAN2
         run: |
           set -euo pipefail
           git init -q
@@ -21,11 +22,10 @@ jobs:
           cd tally-web-dashboard
           npm ci --no-audit --no-fund --legacy-peer-deps
           node --test tests/oracle-site.test.mjs tests/sign-in-state.test.mjs
+          sed -i 's|https://pfqmqpboomwtxgyfqnsn.supabase.co|https://tallyonmob.com|g' index.html
           npm run build > build.log
-          ./node_modules/.bin/esbuild oracle-otp.mjs --bundle --platform=node --format=esm --target=node22 --banner:js="import {createRequire as syncoraRequire} from 'node:module';const require=syncoraRequire(import.meta.url);" --outfile=otp-server.mjs
-          node --check otp-server.mjs
-          tar czf ../assets.tgz otp-server.mjs -C dist assets index.html
-      - name: Publish only the test website
+          tar czf ../assets.tgz -C dist assets index.html
+      - name: Install on private loopback only
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         shell: python
@@ -40,6 +40,6 @@ jobs:
               open('key','w').write('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(body[i:i+70] for i in range(0,len(body),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
               open('hosts','w').write(ip+' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHz5+5nnNdKy43Zfx7WCSKyC19fBI9DHSTcSWmH/4B1B\n')
               ssh=['ssh','-i','key','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=hosts','-o','ConnectTimeout=20','ubuntu@'+ip]
-              publish="set -eu; test \"$(hostname)\" = free-arm-server; umask 077; mkdir ~/web-jan2-RUNID; cd ~/web-jan2-RUNID; tar xzf -; python3 - <<'PY'\nimport pathlib as p,re,base64,json,os,shutil\nroot=p.Path.home()/'tally-test-web'/'dist'\nassert root.resolve()==root\nindex=root/'index.html'\nold=index.read_text()\nassert 'Test environment' in old and 'index-1273cbab.js' in old\nmarker=b'oracle-private-client'\nnew=p.Path('index.html').read_text()\npattern=r'<(?:script|link) [^>]*\"/assets/[^\"]+\"[^>]*>(?:</script>)?'\ntags=re.findall(pattern,new)\nassert len(tags)>=2 and len(tags)==len(re.findall(pattern,old))\nit=iter(tags)\nupdated=re.sub(pattern,lambda m:next(it),old)\nassert updated!=old and 'Test environment' in updated\nmain=re.search(r'src=\"/(assets/index-[\\w-]+.js)\"',updated)[1]\nassert 'Opening Syncora' in p.Path(main).read_text()\nfor f in p.Path('assets').iterdir():\n    assert f.is_file() and not f.is_symlink() and f.suffix!='.map'\n    data=f.read_bytes()\n    assert b'pfqmqpboomwtxgyfqnsn.supabase.co' not in data\n    dest=root/f\n    if dest.exists():\n        assert dest.read_bytes()==data\n    else:\n        f.write_bytes(data)\n        f.chmod(0o644)\n        os.replace(f,dest)\nassert marker in (root/main).read_bytes() and 'test.tallyonmob.com' in (root/main).read_text()\nshutil.copy2(index,'rollback.html')\np.Path('next.html').write_text(updated)\nos.chmod('next.html',0o644)\nassert index.read_text()==old\n\nprint('stage web ready',main)\nPY\ntarget=/opt/syncora-otp/otp.mjs\nsudo cp -p \"$target\" rollback.mjs\nrollback() {\n sudo cp -p rollback.mjs \"$target\"\n sudo docker restart syncora-oracle-otp </dev/null >/dev/null\n}\ntrap rollback ERR\nsudo install -m644 otp-server.mjs \"$target\"\nsudo docker restart syncora-oracle-otp </dev/null >/dev/null\nsleep 4\nsudo docker exec syncora-oracle-otp node -e \"fetch('http://127.0.0.1:8787/api/whatsapp-otp',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(async r=>{await r.json();if(r.status!==400) process.exit(1)})\" </dev/null\ncmp rollback.html ~/tally-test-web/dist/index.html\nmv next.html ~/tally-test-web/dist/index.html\ntrap - ERR\necho 'stage web and otp updated'".replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
+              publish="set -euo pipefail\ntest \"$(hostname)\" = free-arm-server\ncd ~/syncora-prod-jan2\numask 077\ntest -f web/index.html\nmkdir private-RUNID\ntar xzf - -C private-RUNID --no-same-owner\npython3 - <<'PY'\nfrom pathlib import Path\nimport re,os,shutil\nroot=Path('private-RUNID')\nweb=Path('web')\nassert web.resolve()==Path.cwd()/web\nindex=web/'index.html'\noriginal=index.read_bytes()\nassert b'test.tallyonmob.com' not in original\nkey=dict(l.split('=',1) for l in Path('.env').read_text().splitlines())['ANON_KEY'].encode()\nmarker=b'SYNCORA_STAGE_PUBLIC_CONFIG_JAN2'\nassert key and key.count(b'.')==2\nnew=root/'index.html'\nmain=re.search(r'src=\"/(assets/index-[\\w-]+.js)\"',new.read_text())[1]\nassert marker in (root/main).read_bytes() and b'Verify and link' in (root/main).read_bytes()\nfor path in (root/'assets').iterdir():\n assert path.is_file() and not path.is_symlink()\n data=path.read_bytes().replace(marker,key)\n assert b'pfqmqpboomwtxgyfqnsn.supabase.co' not in data\n target=web/'assets'/path.name\n if target.exists():\n  assert data==target.read_bytes()\n else:\n  path.write_bytes(data)\n  path.chmod(0o644)\n  os.replace(path,target)\nassert key in (web/main).read_bytes()\nassert index.read_bytes()==original\nshutil.copy2(index,root/'rollback.html')\nnew.chmod(0o644)\nos.replace(new,index)\nprint('Private website ready',main)\nPY\nif ! curl -fsS -H 'Host: tallyonmob.com' http://127.0.0.1:18974/login | cmp - web/index.html; then cp -p private-RUNID/rollback.html web/index.html; exit 1; fi".replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
               sp.run(ssh+[publish],input=payload,check=True)
 
