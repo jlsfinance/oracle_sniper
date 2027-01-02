@@ -1,79 +1,43 @@
 name: OCI SSH Run
-
-on:
-  workflow_dispatch:
-    inputs:
-      script:
-        description: "Server par chalane wala script (secret kabhi mat likho)"
-        required: true
-        type: string
-
-permissions:
-  contents: read
-
+on: workflow_dispatch
+permissions: {}
 jobs:
-  sshrun:
+  web:
+    if: github.ref == 'refs/heads/ops/test-web-jan2' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 12
     steps:
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: pip install -q oci
-      - name: SSH se script chalao
+      - name: Build pinned Oracle test web
         env:
-          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
-          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
-          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
-          OCI_REGION: ${{ vars.OCI_REGION }}
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SCRIPT: ${{ inputs.script }}
+          VITE_SUPABASE_URL: https://test.tallyonmob.com
+          VITE_APP_SITE_URL: https://test.tallyonmob.com
+          VITE_SUPABASE_ANON_KEY: SYNCORA_STAGE_PUBLIC_CONFIG_JAN2
         run: |
-          python - <<'PY'
-          import os, re, subprocess, time
-          import oci
-          key = os.environ["OCI_PRIVATE_KEY"].replace("\\n", "\n")
-          with open("/tmp/oci_key.pem", "w") as f:
-              f.write(key)
-          os.chmod("/tmp/oci_key.pem", 0o600)
-          raw = os.environ["SSH_PRIVATE_KEY"]
-          body = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "", raw)
-          body = re.sub(r"-----END [A-Z ]*PRIVATE KEY-----", "", body)
-          body = re.sub(r"[^A-Za-z0-9+/=]", "", body)
-          lines = [body[i:i+70] for i in range(0, len(body), 70)]
-          fixed = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END OPENSSH PRIVATE KEY-----\n"
-          with open("/tmp/runner_key", "w") as f:
-              f.write(fixed)
-          os.chmod("/tmp/runner_key", 0o600)
-          cfg = {"user": os.environ["OCI_USER_OCID"].strip(), "key_file": "/tmp/oci_key.pem",
-                 "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
-                 "tenancy": os.environ["OCI_TENANCY_OCID"].strip(),
-                 "region": (os.environ.get("OCI_REGION") or "ap-mumbai-1").strip()}
-          if os.environ.get("OCI_KEY_PASSPHRASE"):
-              cfg["pass_phrase"] = os.environ["OCI_KEY_PASSPHRASE"]
-          oci.config.validate_config(cfg)
-          tenancy = os.environ["OCI_TENANCY_OCID"].strip()
-          comp = (os.environ.get("OCI_COMPARTMENT_OCID") or "").strip() or tenancy
-          compute = oci.core.ComputeClient(cfg)
-          network = oci.core.VirtualNetworkClient(cfg)
-          inst = [i for i in compute.list_instances(comp).data if i.display_name == "free-arm-server" and i.lifecycle_state == "RUNNING"][0]
-          vnic_id = compute.list_vnic_attachments(comp, instance_id=inst.id).data[0].vnic_id
-          ip = network.get_vnic(vnic_id).data.public_ip
-          script = os.environ["SCRIPT"]
-          for attempt in range(1, 13):
-              r = subprocess.run(["ssh", "-i", "/tmp/runner_key", "-o", "StrictHostKeyChecking=accept-new",
-                                  "-o", "ConnectTimeout=15", "-o", "BatchMode=yes", f"ubuntu@{ip}", script],
-                                 capture_output=True, text=True, timeout=1200)
-              if r.returncode == 0:
-                  print(r.stdout)
-                  if r.stderr.strip():
-                      print(r.stderr)
-                  break
-              print(f"koshish {attempt} fail: {r.stderr.strip()[:200]}", flush=True)
-              if attempt < 12:
-                  time.sleep(30)
-          else:
-              raise SystemExit("SSH nahi hua")
-          PY
+          set -euo pipefail
+          git init -q
+          sha=d5fe80ee099d652e490d19bfd36ce0621e495d0f
+          git fetch --depth=1 https://github.com/jlsfinance/TALLYONMOB.git "$sha"
+          git checkout FETCH_HEAD -- tally-web-dashboard
+          cd tally-web-dashboard
+          npm ci --no-audit --no-fund --legacy-peer-deps
+          node --test tests/oracle-site.test.mjs tests/sign-in-state.test.mjs
+          npm run build > build.log
+          tar czf ../assets.tgz -C dist assets index.html
+      - name: Publish only the test website
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        shell: python
+        run: |
+          import os, re, subprocess as sp, tempfile, pathlib, shlex
+          os.umask(0o077)
+          payload=pathlib.Path('assets.tgz').read_bytes()
+          body=re.sub(r'-----[A-Z ]+-----|\s','',os.environ.pop('SSH_PRIVATE_KEY'))
+          ip='80.225.201.15'
+          with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+              os.chdir(tmp)
+              open('key','w').write('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(body[i:i+70] for i in range(0,len(body),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+              open('hosts','w').write(ip+' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHz5+5nnNdKy43Zfx7WCSKyC19fBI9DHSTcSWmH/4B1B\n')
+              ssh=['ssh','-i','key','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=hosts','-o','ConnectTimeout=20','ubuntu@'+ip]
+              publish="set -eu; test \"$(hostname)\" = free-arm-server; umask 077; mkdir ~/web-jan2-RUNID; cd ~/web-jan2-RUNID; tar xzf -; python3 - <<'PY'\nimport pathlib as p,re,base64,json,os,shutil\nroot=p.Path.home()/'tally-test-web'/'dist'\nassert root.resolve()==root\nindex=root/'index.html'\nold=index.read_text()\nassert 'Test environment' in old and 'index-3bdc9557.js' in old\noldjs=(root/'assets/index-3bdc9557.js').read_text()\npublic=set(re.findall(r'https://test\\.tallyonmob\\.com\"\\.trim\\(\\),\\w+=\"([^\"]+)\"\\.trim\\(',oldjs))\nassert len(public)==1\nanon=public.pop()\nassert re.fullmatch(r'[\\w-]+\\.[\\w-]+\\.[\\w-]+',anon)\nassert json.loads(base64.urlsafe_b64decode(anon.split('.')[1]+'==='))['role']=='anon'\nmarker=b'SYNCORA_STAGE_PUBLIC_CONFIG_JAN2'\nnew=p.Path('index.html').read_text()\npattern=r'<(?:script|link) [^>]*\"/assets/[^\"]+\"[^>]*>(?:</script>)?'\ntags=re.findall(pattern,new)\nassert len(tags)>=2 and len(tags)==len(re.findall(pattern,old))\nit=iter(tags)\nupdated=re.sub(pattern,lambda m:next(it),old)\nassert updated!=old and 'Test environment' in updated\nmain=re.search(r'src=\"/(assets/index-[\\w-]+.js)\"',updated)[1]\nassert 'Opening Syncora' in p.Path(main).read_text()\nfor f in p.Path('assets').iterdir():\n    assert f.is_file() and not f.is_symlink() and f.suffix!='.map'\n    data=f.read_bytes().replace(marker,anon.encode())\n    assert b'pfqmqpboomwtxgyfqnsn.supabase.co' not in data\n    dest=root/f\n    if dest.exists():\n        assert dest.read_bytes()==data\n    else:\n        f.write_bytes(data)\n        f.chmod(0o644)\n        os.replace(f,dest)\nassert anon in (root/main).read_text()\nshutil.copy2(index,'rollback.html')\np.Path('next.html').write_text(updated)\nos.chmod('next.html',0o644)\nassert index.read_text()==old\nos.replace('next.html',index)\nprint('stage web updated',main)\nPY".replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
+              sp.run(ssh+[publish],input=payload,check=True)
+
