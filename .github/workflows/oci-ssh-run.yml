@@ -7,23 +7,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Build pinned Oracle test web
-        env:
-          VITE_SUPABASE_URL: https://test.tallyonmob.com
-          VITE_APP_SITE_URL: https://test.tallyonmob.com
-          VITE_SUPABASE_ANON_KEY: SYNCORA_STAGE_PUBLIC_CONFIG_JAN2
+      - name: Package offline API candidate
         run: |
           set -euo pipefail
           git init -q
-          sha=d5fe80ee099d652e490d19bfd36ce0621e495d0f
+          sha=81954d484ba7021c904bb3b6321f0146cd984f54
           git fetch --depth=1 https://github.com/jlsfinance/TALLYONMOB.git "$sha"
           git checkout FETCH_HEAD -- tally-web-dashboard
           cd tally-web-dashboard
-          npm ci --no-audit --no-fund --legacy-peer-deps
-          node --test tests/oracle-site.test.mjs tests/sign-in-state.test.mjs
-          npm run build > build.log
-          tar czf ../assets.tgz -C dist assets index.html
-      - name: Publish only the test website
+          npm ci --no-audit --no-fund --ignore-scripts --legacy-peer-deps --omit=dev
+          mkdir -p oracle-production/runtime/api
+          cp -r api/_lib oracle-production/runtime/api/
+          cp -r node_modules package.json package-lock.json oracle-otp.mjs oracle-recovery.mjs oracle-staff.mjs oracle-production/runtime/
+          tar czf ../assets.tgz -C oracle-production .
+      - name: Validate on test VM without publishing ports
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         shell: python
@@ -38,6 +35,6 @@ jobs:
               open('key','w').write('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(body[i:i+70] for i in range(0,len(body),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
               open('hosts','w').write(ip+' ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHz5+5nnNdKy43Zfx7WCSKyC19fBI9DHSTcSWmH/4B1B\n')
               ssh=['ssh','-i','key','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=hosts','-o','ConnectTimeout=20','ubuntu@'+ip]
-              publish="set -eu; test \"$(hostname)\" = free-arm-server; umask 077; mkdir ~/web-jan2-RUNID; cd ~/web-jan2-RUNID; tar xzf -; python3 - <<'PY'\nimport pathlib as p,re,base64,json,os,shutil\nroot=p.Path.home()/'tally-test-web'/'dist'\nassert root.resolve()==root\nindex=root/'index.html'\nold=index.read_text()\nassert 'Test environment' in old and 'index-3bdc9557.js' in old\noldjs=(root/'assets/index-3bdc9557.js').read_text()\npublic=set(re.findall(r'https://test\\.tallyonmob\\.com\"\\.trim\\(\\),\\w+=\"([^\"]+)\"\\.trim\\(',oldjs))\nassert len(public)==1\nanon=public.pop()\nassert re.fullmatch(r'[\\w-]+\\.[\\w-]+\\.[\\w-]+',anon)\nassert json.loads(base64.urlsafe_b64decode(anon.split('.')[1]+'==='))['role']=='anon'\nmarker=b'SYNCORA_STAGE_PUBLIC_CONFIG_JAN2'\nnew=p.Path('index.html').read_text()\npattern=r'<(?:script|link) [^>]*\"/assets/[^\"]+\"[^>]*>(?:</script>)?'\ntags=re.findall(pattern,new)\nassert len(tags)>=2 and len(tags)==len(re.findall(pattern,old))\nit=iter(tags)\nupdated=re.sub(pattern,lambda m:next(it),old)\nassert updated!=old and 'Test environment' in updated\nmain=re.search(r'src=\"/(assets/index-[\\w-]+.js)\"',updated)[1]\nassert 'Opening Syncora' in p.Path(main).read_text()\nfor f in p.Path('assets').iterdir():\n    assert f.is_file() and not f.is_symlink() and f.suffix!='.map'\n    data=f.read_bytes().replace(marker,anon.encode())\n    assert b'pfqmqpboomwtxgyfqnsn.supabase.co' not in data\n    dest=root/f\n    if dest.exists():\n        assert dest.read_bytes()==data\n    else:\n        f.write_bytes(data)\n        f.chmod(0o644)\n        os.replace(f,dest)\nassert anon in (root/main).read_text()\nshutil.copy2(index,'rollback.html')\np.Path('next.html').write_text(updated)\nos.chmod('next.html',0o644)\nassert index.read_text()==old\nos.replace('next.html',index)\nprint('stage web updated',main)\nPY".replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
+              publish="set -eu\ntest \"$(hostname)\" = free-arm-server\numask 077\nmkdir ~/api-review-RUNID\ncd ~/api-review-RUNID\ntar xzf -\nchmod -R a+rX runtime\nsudo docker compose -f compose.yaml config --no-env-resolution --quiet\nsh test-gateway.sh\nsudo docker run --rm -i --pull=never --network none --read-only --user node --memory=256m --cpus=1 --pids-limit 64 -v \"$PWD/runtime:/app:ro\" -w /app node:22-alpine node --input-type=module <<'NODE'\nimport {spawn} from 'node:child_process';\nimport assert from 'node:assert/strict';\nconst env={SYNCORA_ORACLE_STAGE:'production',SUPABASE_URL:'http://prod-kong:8000',ORACLE_RECOVERY:'1',MAIL_USER:'qa@example.invalid',MAIL_PASS:'dummy',SUPABASE_SERVICE_ROLE_KEY:'dummy',WHATSAPP_OTP_API_KEY:'dummy',WHATSAPP_OTP_API_URL:'https://example.invalid'};\nfor(const [name,port,path] of [['otp',8787,'whatsapp-otp'],['staff',8789,'staff-whatsapp'],['recovery',8788,'recovery']]){\n const child=spawn(process.execPath,['oracle-'+name+'.mjs'],{env,stdio:'inherit'});\n try{\n  let res;\n  for(let i=0;i<50&&!res;i++){\n   await new Promise(r=>setTimeout(r,100));\n   res=await fetch('http://127.0.0.1:'+port+'/api/'+path,{method:'POST',headers:{origin:'https://test.tallyonmob.com','content-type':'application/json'},body:'{}'}).catch(()=>null)\n  }\n  assert.equal(res?.status,403);\n  console.log(name,'production boundary passed')\n }finally{child.kill()}\n}\nNODE".replace('RUNID',str(int(os.environ['GITHUB_RUN_ID'])))
               sp.run(ssh+[publish],input=payload,check=True)
 
